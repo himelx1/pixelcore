@@ -10,9 +10,22 @@ export type ToolId =
   | 'sprite'
   | 'layers'
   | 'shade'
+  | 'grid'
+  | 'mirror'
+  | 'push'
   | 'pan';
 
-export type ShapeKind = 'line' | 'rect' | 'ellipse' | 'isoDiamond' | 'isoCube';
+export type ShapeKind =
+  | 'line'
+  | 'isoLine'
+  | 'rect'
+  | 'ellipse'
+  | 'isoDiamond'
+  | 'isoCube';
+
+export type CubeEdgeStyle = '1-edge' | '2-edge' | '3-edge' | '4-edge' | '5-edge' | '6-edge';
+
+export type GridStyle = 'square' | 'iso' | 'guides';
 
 export type LightDirection = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 
@@ -26,6 +39,12 @@ export interface RGBA {
 export interface Point {
   x: number;
   y: number;
+}
+
+export interface ViewportTransform {
+  offsetX: number;
+  offsetY: number;
+  scale: number;
 }
 
 export interface Layer {
@@ -90,9 +109,18 @@ export interface AppSettings {
   brushSize: number;
   shapeKind: ShapeKind;
   shapeFilled: boolean;
+  shapeThickness: number;
+  cubeEdgeStyle: CubeEdgeStyle;
   autoShade: boolean;
   castShadow: boolean;
   lightDirection: LightDirection;
+  gridStyle: GridStyle;
+  gridSpacing: number; // 1..32
+  gridOpacity: number; // 10..100
+  shadeMode: 'lighten' | 'darken';
+  shadeToolMode: 'brush' | 'fill';
+  symmetryEnabled: boolean;
+  symmetryColumn: number | null;
 }
 
 export interface HistoryLayerSnapshot {
@@ -106,4 +134,15 @@ export interface HistoryLayerSnapshot {
 export interface HistorySnapshot {
   layers: HistoryLayerSnapshot[];
   activeLayerId: string;
+}
+
+export interface EditorSessionState {
+  id: 'active_session';
+  activeProjectId: string | null;
+  activeLayerId: string;
+  activeTool: ToolId;
+  viewport: ViewportTransform | null;
+  undoStack: HistorySnapshot[];
+  redoStack: HistorySnapshot[];
+  updatedAt: number;
 }

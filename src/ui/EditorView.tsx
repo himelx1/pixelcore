@@ -1,11 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  Crosshair,
+  ArrowDown,
+  ArrowUp,
+  Clipboard,
   Download,
   Eraser,
-  Grid,
-  Hash,
+  Eye,
+  EyeOff,
+  FlipHorizontal2,
+  Maximize2,
   Pipette,
   Plus,
   Redo2,
@@ -14,24 +17,40 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { computeShapePixels } from '../core/drawingAlgorithms';
 import { HistoryManager } from '../core/history';
-import { getIsometricFaceColors, getShadowOffset, hexToRgba } from '../core/isometric';
 import {
+  getIsometricFaceColors,
+  getShadowOffset,
+  hexToRgba,
+  rgbaToHex,
+} from '../core/isometric';
+import {
+  blendPixelOver,
   blitBuffer,
   clearRegion,
   cloneBuffer,
   compositeLayers,
+  computeProjectedShadowStamps,
   createBuffer,
   cropBuffer,
   flipHorizontal,
   flipVertical,
+  getPixel,
+  outlineSelectionBuffer,
   rotate90CCW,
   rotate90CW,
   setPixel,
 } from '../core/pixelBuffer';
-import { saveProject, saveUserSprite } from '../core/storage';
+import {
+  saveEditorSession,
+  saveProject,
+  saveUserSprite,
+} from '../core/storage';
 import {
   AppSettings,
+  CubeEdgeStyle,
+  EditorSessionState,
   FloatingBuffer,
   Layer,
   LightDirection,
@@ -40,6 +59,7 @@ import {
   ShapeKind,
   SpriteItem,
   ToolId,
+  ViewportTransform,
 } from '../core/types';
 import { getToolDef } from '../tools/toolRegistry';
 import { CanvasStage } from './CanvasStage';
@@ -47,50 +67,88 @@ import { ColorPickerModal } from './ColorPickerModal';
 import { ExportModal } from './ExportModal';
 import { ShapeIcon, ToolIcon } from './Icons';
 import { LayersDrawer } from './LayersDrawer';
-import { SelectionActionBar } from './SelectionActionBar';
+import { SelectionActionBar, SelectionShadowConfig } from './SelectionActionBar';
 import { SpriteLibraryModal } from './SpriteLibraryModal';
+import { TopPaletteBar } from './TopPaletteBar';
 
 interface EditorViewProps {
   project: Project;
+  initialSession?: EditorSessionState | null;
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
   onProjectSaved: (updated: Project) => void;
-  onBackHome: () => void;
   onOpenSettings: () => void;
 }
 
 const SHAPE_KINDS: { id: ShapeKind; label: string }[] = [
   { id: 'line', label: 'Line' },
+  { id: 'isoLine', label: 'Iso Line' },
   { id: 'rect', label: 'Rect' },
   { id: 'ellipse', label: 'Circle' },
   { id: 'isoDiamond', label: 'Iso Tile' },
   { id: 'isoCube', label: 'Iso Cube' },
 ];
 
+const CUBE_EDGE_STYLES: { id: CubeEdgeStyle; label: string }[] = [
+  { id: '1-edge', label: '1-Edge' },
+  { id: '2-edge', label: '2-Edge' },
+  { id: '3-edge', label: '3-Edge' },
+  { id: '4-edge', label: '4-Edge' },
+  { id: '5-edge', label: '5-Edge' },
+  { id: '6-edge', label: '6-Edge' },
+];
+
 export const EditorView: React.FC<EditorViewProps> = ({
   project: initialProject,
+  initialSession,
   settings,
   onUpdateSettings,
   onProjectSaved,
-  onBackHome,
   onOpenSettings,
 }) => {
   const [proj, setProj] = useState<Project>(initialProject);
-  const [activeTool, setActiveTool] = useState<ToolId>('pencil');
-  const [shadeMode, setShadeMode] = useState<'lighten' | 'darken'>('lighten');
+  const [activeTool, setActiveTool] = useState<ToolId>(
+    initialSession?.activeProjectId === initialProject.id && initialSession.activeTool
+      ? initialSession.activeTool
+      : 'pencil'
+  );
+  const [openDrawerBar, setOpenDrawerBar] = useState<'none' | 'layers' | 'grid' | 'mirror'>('none');
+
   const [selection, setSelection] = useState<SelectionState | null>(null);
+  const [selectionMode, setSelectionMode] = useState<'bounds' | 'pixels'>('pixels');
   const [clipboard, setClipboard] = useState<FloatingBuffer | null>(null);
+  const [shadowPreviewCfg, setShadowPreviewCfg] = useState<SelectionShadowConfig | null>(null);
+
+  // Remember per-shape exact numeric inputs cleanly (empty by default)
+  const [shapeDimsByKind, setShapeDimsByKind] = useState<
+    Partial<Record<ShapeKind, { w: string; h: string }>>
+  >({});
+  const shapeWidthInput = shapeDimsByKind[settings.shapeKind]?.w ?? '';
+  const shapeHeightInput = shapeDimsByKind[settings.shapeKind]?.h ?? '';
+  const setShapeDimField = (field: 'w' | 'h', raw: string) => {
+    const clean = raw.replace(/[^0-9]/g, '');
+    setShapeDimsByKind((prev) => ({
+      ...prev,
+      [settings.shapeKind]: {
+        w: field === 'w' ? clean : prev[settings.shapeKind]?.w ?? '',
+        h: field === 'h' ? clean : prev[settings.shapeKind]?.h ?? '',
+      },
+    }));
+  };
+  const shadeSwipeStartRef = useRef<{ kind: 'mode' | 'tone'; x: number } | null>(null);
+
+  // Mirror column input (hidden/collapsed until Mirror icon is tapped)
+  const [symColInput, setSymColInput] = useState(
+    settings.symmetryColumn !== null ? String(settings.symmetryColumn) : ''
+  );
 
   const [colorModalTab, setColorModalTab] = useState<'picker' | 'bulk' | null>(null);
   const [showSpriteModal, setShowSpriteModal] = useState(false);
-  const [showLayersDrawer, setShowLayersDrawer] = useState(false);
-  const [exportPayload, setExportPayload] = useState<{
+  const [showLayersModal, setShowLayersModal] = useState(false);
+  const [exportModalState, setExportModalState] = useState<{
     title: string;
     filename: string;
-    width: number;
-    height: number;
-    buffer: Uint8ClampedArray;
-    projectForJson?: Project;
+    selectionTarget?: { width: number; height: number; buffer: Uint8ClampedArray };
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -103,7 +161,20 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const historyRef = useRef(new HistoryManager());
   const [, setHistoryTick] = useState(0);
+  const viewportRef = useRef<ViewportTransform | null>(
+    initialSession?.activeProjectId === initialProject.id ? initialSession.viewport : null
+  );
+
   const saveTimeoutRef = useRef<number | null>(null);
+  const sessionTimeoutRef = useRef<number | null>(null);
+
+  // Hydrate undo/redo stack if restoring session
+  useEffect(() => {
+    if (initialSession && initialSession.activeProjectId === initialProject.id) {
+      historyRef.current.load(initialSession.undoStack ?? [], initialSession.redoStack ?? []);
+      setHistoryTick((t) => t + 1);
+    }
+  }, [initialProject.id, initialSession]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -112,14 +183,38 @@ export const EditorView: React.FC<EditorViewProps> = ({
     }, 2000);
   }, []);
 
-  // Debounced auto-save to IndexedDB whenever project changes
+  const scheduleSessionPersist = useCallback(
+    (targetProj: Project, tool: ToolId) => {
+      if (sessionTimeoutRef.current) window.clearTimeout(sessionTimeoutRef.current);
+      sessionTimeoutRef.current = window.setTimeout(() => {
+        const stacks = historyRef.current.exportStacks();
+        saveEditorSession({
+          id: 'active_session',
+          activeProjectId: targetProj.id,
+          activeLayerId: targetProj.activeLayerId,
+          activeTool: tool,
+          viewport: viewportRef.current,
+          undoStack: stacks.undoStack,
+          redoStack: stacks.redoStack,
+          updatedAt: Date.now(),
+        });
+      }, 150);
+    },
+    []
+  );
+
+  // Save initial active session on mount
+  useEffect(() => {
+    scheduleSessionPersist(proj, activeTool);
+  }, [proj, activeTool, scheduleSessionPersist]);
+
   const scheduleSave = useCallback(
     (nextProj: Project) => {
       if (saveTimeoutRef.current) window.clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = window.setTimeout(async () => {
         const saved = await saveProject(nextProj);
         onProjectSaved(saved);
-      }, 280);
+      }, 160);
     },
     [onProjectSaved]
   );
@@ -127,6 +222,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   useEffect(() => {
     return () => {
       if (saveTimeoutRef.current) window.clearTimeout(saveTimeoutRef.current);
+      if (sessionTimeoutRef.current) window.clearTimeout(sessionTimeoutRef.current);
     };
   }, []);
 
@@ -239,10 +335,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
     [updateProject]
   );
 
-  // Ensure active selection pixels are lifted into floating buffer before transforms
-  const ensureFloating = useCallback((): FloatingBuffer | null => {
+  // Lift pixels from active layer into floating buffer if not already floating
+  const ensureFloatingState = useCallback((): SelectionState | null => {
     if (!selection) return null;
-    if (selection.floating) return selection.floating;
+    if (selection.floating) return selection;
     const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
     if (!activeLayer) return null;
 
@@ -277,11 +373,52 @@ export const EditorView: React.FC<EditorViewProps> = ({
       data: lifted,
       mask: selection.mask,
     };
-    setSelection({ ...selection, floating: fl });
-    return fl;
+    const nextSel: SelectionState = { ...selection, floating: fl };
+    setSelection(nextSel);
+    return nextSel;
   }, [handleCommitStroke, proj.activeLayerId, proj.layers, proj.height, proj.width, selection]);
 
+  const handleChangeSelectionMode = (mode: 'bounds' | 'pixels') => {
+    if (mode === selectionMode) return;
+    if (mode === 'bounds' && selection?.floating) {
+      // Commit floating pixels onto layer before switching to Bounds edit mode
+      const fl = selection.floating;
+      updateProject(
+        (prev) => ({
+          ...prev,
+          layers: prev.layers.map((l) => {
+            if (l.id !== prev.activeLayerId) return l;
+            const nextData = cloneBuffer(l.data);
+            blitBuffer(
+              nextData,
+              prev.width,
+              prev.height,
+              fl.data,
+              fl.width,
+              fl.height,
+              fl.x,
+              fl.y,
+              fl.mask
+            );
+            return { ...l, data: nextData };
+          }),
+        }),
+        true
+      );
+      setSelection({
+        x: fl.x,
+        y: fl.y,
+        width: fl.width,
+        height: fl.height,
+        mask: fl.mask,
+      });
+    }
+    setSelectionMode(mode);
+  };
+
   const getSelectionBuffer = useCallback((): {
+    x: number;
+    y: number;
     width: number;
     height: number;
     data: Uint8ClampedArray;
@@ -290,6 +427,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
     if (!selection) return null;
     if (selection.floating) {
       return {
+        x: selection.floating.x,
+        y: selection.floating.y,
         width: selection.floating.width,
         height: selection.floating.height,
         data: cloneBuffer(selection.floating.data),
@@ -299,6 +438,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
     const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
     if (!activeLayer) return null;
     return {
+      x: selection.x,
+      y: selection.y,
       width: selection.width,
       height: selection.height,
       data: cropBuffer(
@@ -316,8 +457,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
   }, [proj.activeLayerId, proj.height, proj.layers, proj.width, selection]);
 
   const handleSelectionNudge = (dx: number, dy: number) => {
-    const fl = ensureFloating();
-    if (!fl) return;
+    if (!selection) return;
+    if (selectionMode === 'bounds' && !selection.floating) {
+      const nx = Math.max(0, Math.min(proj.width - selection.width, selection.x + dx));
+      const ny = Math.max(0, Math.min(proj.height - selection.height, selection.y + dy));
+      setSelection({ ...selection, x: nx, y: ny });
+      return;
+    }
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
     const nx = fl.x + dx;
     const ny = fl.y + dy;
     setSelection({
@@ -331,8 +480,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleSelectionFlipH = () => {
-    const fl = ensureFloating();
-    if (!fl) return;
+    setSelectionMode('pixels');
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
     const res = flipHorizontal(fl.data, fl.width, fl.height, fl.mask);
     setSelection({
       x: fl.x,
@@ -345,8 +496,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleSelectionFlipV = () => {
-    const fl = ensureFloating();
-    if (!fl) return;
+    setSelectionMode('pixels');
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
     const res = flipVertical(fl.data, fl.width, fl.height, fl.mask);
     setSelection({
       x: fl.x,
@@ -359,8 +512,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleSelectionRotateCW = () => {
-    const fl = ensureFloating();
-    if (!fl) return;
+    setSelectionMode('pixels');
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
     const res = rotate90CW(fl.data, fl.width, fl.height, fl.mask);
     setSelection({
       x: fl.x,
@@ -380,8 +535,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleSelectionRotateCCW = () => {
-    const fl = ensureFloating();
-    if (!fl) return;
+    setSelectionMode('pixels');
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
     const res = rotate90CCW(fl.data, fl.width, fl.height, fl.mask);
     setSelection({
       x: fl.x,
@@ -402,24 +559,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const handleSelectionCopy = () => {
     const buf = getSelectionBuffer();
-    if (!buf || !selection) return;
+    if (!buf) return;
     setClipboard({
-      x: selection.x,
-      y: selection.y,
+      x: buf.x,
+      y: buf.y,
       width: buf.width,
       height: buf.height,
       data: buf.data,
       mask: buf.mask,
     });
-    showToast('Copied selection');
+    showToast('Copied selection — tap Paste');
   };
 
   const handleSelectionCut = () => {
     const buf = getSelectionBuffer();
     if (!buf || !selection) return;
     setClipboard({
-      x: selection.x,
-      y: selection.y,
+      x: buf.x,
+      y: buf.y,
       width: buf.width,
       height: buf.height,
       data: buf.data,
@@ -452,6 +609,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     const px = Math.max(0, Math.floor((proj.width - clipboard.width) / 2));
     const py = Math.max(0, Math.floor((proj.height - clipboard.height) / 2));
     setActiveTool('select');
+    setSelectionMode('pixels');
     setSelection({
       x: px,
       y: py,
@@ -467,7 +625,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     });
   };
 
-  const handleSelectionClear = () => {
+  const handleSelectionErase = () => {
     if (!selection) return;
     if (!selection.floating) {
       const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
@@ -485,19 +643,156 @@ export const EditorView: React.FC<EditorViewProps> = ({
         );
         handleCommitStroke(next);
       }
+    } else {
+      setSelection({
+        ...selection,
+        floating: {
+          ...selection.floating,
+          data: createBuffer(selection.floating.width, selection.floating.height),
+        },
+      });
     }
     setSelection(null);
+  };
+
+  const handleSelectionOutline = (thickness: 1 | 2, colorHex: string) => {
+    if (!selection) return;
+    const buf = getSelectionBuffer();
+    if (!buf) return;
+
+    let hasOpaque = false;
+    for (let row = 0; row < buf.height && !hasOpaque; row++) {
+      for (let col = 0; col < buf.width; col++) {
+        if (buf.mask && buf.mask[row * buf.width + col] === 0) continue;
+        if (buf.data[(row * buf.width + col) * 4 + 3] > 0) {
+          hasOpaque = true;
+          break;
+        }
+      }
+    }
+    if (!hasOpaque) {
+      showToast('No opaque pixels in selection');
+      return;
+    }
+
+    const res = outlineSelectionBuffer({
+      x: buf.x,
+      y: buf.y,
+      width: buf.width,
+      height: buf.height,
+      data: buf.data,
+      mask: buf.mask,
+      canvasW: proj.width,
+      canvasH: proj.height,
+      thickness,
+      outlineColor: hexToRgba(colorHex),
+    });
+
+    const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
+    if (!activeLayer) return;
+
+    const nextLayerData = cloneBuffer(activeLayer.data);
+    blitBuffer(
+      nextLayerData,
+      proj.width,
+      proj.height,
+      res.data,
+      res.width,
+      res.height,
+      res.x,
+      res.y,
+      res.mask
+    );
+    handleCommitStroke(nextLayerData);
+
+    setSelectionMode('pixels');
+    setSelection({
+      x: res.x,
+      y: res.y,
+      width: res.width,
+      height: res.height,
+      mask: res.mask,
+    });
+    showToast(`Applied ${thickness}px outline`);
+  };
+
+  // Live shadow preview stamps computed whenever shadow sub-panel is active
+  const shadowPreviewStamps = useMemo(() => {
+    if (!shadowPreviewCfg || !selection) return null;
+    const buf = getSelectionBuffer();
+    if (!buf) return null;
+    return computeProjectedShadowStamps({
+      srcX: buf.x,
+      srcY: buf.y,
+      srcW: buf.width,
+      srcH: buf.height,
+      data: buf.data,
+      mask: buf.mask,
+      canvasW: proj.width,
+      canvasH: proj.height,
+      lightDirection: shadowPreviewCfg.lightDirection,
+      distance: shadowPreviewCfg.distance,
+      opacityPct: shadowPreviewCfg.opacityPct,
+    });
+  }, [getSelectionBuffer, proj.height, proj.width, selection, shadowPreviewCfg]);
+
+  const handleApplySelectionShadow = (cfg: SelectionShadowConfig) => {
+    if (!selection) return;
+    // Lift pixels first so shadow stamps neatly underneath on the active layer
+    const lifted = ensureFloatingState();
+    if (!lifted?.floating) return;
+    const fl = lifted.floating;
+    const stamps = computeProjectedShadowStamps({
+      srcX: fl.x,
+      srcY: fl.y,
+      srcW: fl.width,
+      srcH: fl.height,
+      data: fl.data,
+      mask: fl.mask,
+      canvasW: proj.width,
+      canvasH: proj.height,
+      lightDirection: cfg.lightDirection,
+      distance: cfg.distance,
+      opacityPct: cfg.opacityPct,
+    });
+    if (stamps.length === 0) return;
+    const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
+    if (!activeLayer) return;
+    const next = cloneBuffer(activeLayer.data);
+    for (const s of stamps) {
+      blendPixelOver(next, proj.width, proj.height, s.x, s.y, s.color);
+    }
+    handleCommitStroke(next);
+    setShadowPreviewCfg(null);
+    showToast('Applied cast shadow');
   };
 
   const handleSaveSelectionToFile = () => {
     const buf = getSelectionBuffer();
     if (!buf) return;
-    setExportPayload({
-      title: 'Save Selection',
+    setExportModalState({
+      title: 'Export Selection',
       filename: `${proj.name}-selection`,
-      width: buf.width,
-      height: buf.height,
-      buffer: buf.data,
+      selectionTarget: {
+        width: buf.width,
+        height: buf.height,
+        buffer: buf.data,
+      },
+    });
+  };
+
+  const handleOpenDownload = () => {
+    const selBuf = selection ? getSelectionBuffer() : null;
+    setExportModalState({
+      title: selBuf ? 'Export Selection or Sheet' : 'Export Project',
+      filename: proj.name,
+      selectionTarget: selBuf
+        ? {
+            width: selBuf.width,
+            height: selBuf.height,
+            buffer: selBuf.data,
+          }
+        : undefined,
     });
   };
 
@@ -513,7 +808,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       createdAt: Date.now(),
     };
     await saveUserSprite(sprite);
-    showToast(`Saved "${name}" to Sprite Library`);
+    showToast(`Saved "${name}"`);
   };
 
   const handleInsertSprite = (sprite: SpriteItem) => {
@@ -521,6 +816,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     const px = Math.max(0, Math.floor((proj.width - sprite.width) / 2));
     const py = Math.max(0, Math.floor((proj.height - sprite.height) / 2));
     setActiveTool('select');
+    setSelectionMode('pixels');
     setSelection({
       x: px,
       y: py,
@@ -535,6 +831,59 @@ export const EditorView: React.FC<EditorViewProps> = ({
       },
     });
     showToast(`Placed ${sprite.name}`);
+  };
+
+  const isSizedShape =
+    settings.shapeKind === 'rect' ||
+    settings.shapeKind === 'ellipse' ||
+    settings.shapeKind === 'isoDiamond';
+
+  // Numeric Shape Placement (only for sized shapes: Rect, Circle, Iso Tile)
+  const shapeNumericDims = useMemo(() => {
+    if (!isSizedShape) return null;
+    const w = parseInt(shapeWidthInput, 10);
+    const h = parseInt(shapeHeightInput, 10);
+    if (!shapeWidthInput || !shapeHeightInput || Number.isNaN(w) || Number.isNaN(h)) {
+      return null;
+    }
+    if (w < 1 || h < 1 || w > 512 || h > 512) return null;
+    return { width: w, height: h };
+  }, [isSizedShape, shapeHeightInput, shapeWidthInput]);
+
+  const handlePlaceNumericShape = () => {
+    if (!shapeNumericDims) return;
+    const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
+    if (!activeLayer) return;
+    const x0 = Math.max(0, Math.floor((proj.width - shapeNumericDims.width) / 2));
+    const y0 = Math.max(0, Math.floor((proj.height - shapeNumericDims.height) / 2));
+    const x1 = x0 + shapeNumericDims.width - 1;
+    const y1 = y0 + shapeNumericDims.height - 1;
+    const stamps = computeShapePixels({
+      kind: settings.shapeKind,
+      x0,
+      y0,
+      x1,
+      y1,
+      color: hexToRgba(proj.activeColor),
+      filled: settings.shapeFilled,
+      thickness: settings.shapeThickness,
+      cubeEdgeStyle: settings.cubeEdgeStyle,
+      autoShade: settings.autoShade,
+      castShadow: settings.castShadow,
+      lightDirection: proj.lightDirection,
+    });
+    const next = cloneBuffer(activeLayer.data);
+    for (const p of stamps) {
+      setPixel(next, proj.width, proj.height, p.x, p.y, p.color);
+      if (settings.symmetryEnabled && settings.symmetryColumn !== null) {
+        const mx = settings.symmetryColumn * 2 - 1 - p.x;
+        if (mx >= 0 && mx < proj.width) {
+          setPixel(next, proj.width, proj.height, mx, p.y, p.color);
+        }
+      }
+    }
+    handleCommitStroke(next);
+    showToast(`Placed ${shapeNumericDims.width}×${shapeNumericDims.height}`);
   };
 
   // Layer actions
@@ -590,217 +939,118 @@ export const EditorView: React.FC<EditorViewProps> = ({
     showToast('Applied cast shadow');
   };
 
+  // PUSH Eyedropper at crosshair
+  const handlePushSampleColor = () => {
+    const comp = compositeLayers(proj.layers, proj.width, proj.height);
+    const px = getPixel(comp, proj.width, proj.height, cursorCoords.x, cursorCoords.y);
+    if (px.a > 0) {
+      const hex = rgbaToHex(px);
+      handlePickColor(hex);
+      showToast(`Sampled ${hex}`);
+    } else {
+      showToast('Empty pixel');
+    }
+  };
+
   const handleToolClick = (id: ToolId) => {
     const def = getToolDef(id);
     if (def.isAction) {
       if (id === 'color') setColorModalTab('picker');
       else if (id === 'sprite') setShowSpriteModal(true);
-      else if (id === 'layers') setShowLayersDrawer(true);
+      else if (id === 'layers') setOpenDrawerBar((b) => (b === 'layers' ? 'none' : 'layers'));
+      else if (id === 'grid') setOpenDrawerBar((b) => (b === 'grid' ? 'none' : 'grid'));
+      else if (id === 'mirror') {
+        setOpenDrawerBar((b) => {
+          if (b === 'mirror') return 'none';
+          setSymColInput(
+            settings.symmetryColumn !== null ? String(settings.symmetryColumn) : ''
+          );
+          return 'mirror';
+        });
+      } else if (id === 'push') {
+        setOpenDrawerBar('none');
+        onUpdateSettings({ ...settings, pushCursorMode: !settings.pushCursorMode });
+      }
       return;
     }
+    setOpenDrawerBar('none');
     if (id !== 'select' && id !== 'lasso' && selection) {
       commitFloatingIfNeeded();
     }
     setActiveTool(id);
   };
 
-  const handleBack = async () => {
-    commitFloatingIfNeeded();
-    const saved = await saveProject(proj);
-    onProjectSaved(saved);
-    onBackHome();
+  // Symmetry column input & immediate collapse on apply
+  const handleSymmetryColChange = (raw: string) => {
+    setSymColInput(raw.replace(/[^0-9]/g, ''));
   };
 
-  const handleExportProject = () => {
-    commitFloatingIfNeeded();
-    const composited = compositeLayers(proj.layers, proj.width, proj.height);
-    setExportPayload({
-      title: 'Export Project',
-      filename: proj.name,
-      width: proj.width,
-      height: proj.height,
-      buffer: composited,
-      projectForJson: proj,
+  const handleApplyMirror = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const parsed = parseInt(symColInput, 10);
+    const col =
+      !symColInput || Number.isNaN(parsed)
+        ? Math.floor(proj.width / 2)
+        : Math.max(1, Math.min(proj.width, parsed));
+    setSymColInput(String(col));
+    onUpdateSettings({
+      ...settings,
+      symmetryEnabled: true,
+      symmetryColumn: col,
     });
+    setOpenDrawerBar('none');
+    showToast(`Mirror col ${col}`);
   };
 
-  const toolRow1 = settings.toolOrder.slice(0, 6);
-  const toolRow2 = settings.toolOrder.slice(6, 12);
+  const handleDisableMirror = () => {
+    onUpdateSettings({
+      ...settings,
+      symmetryEnabled: false,
+    });
+    setOpenDrawerBar('none');
+    showToast('Mirror off');
+  };
 
-  // Split palette into 2 clean horizontal rows
-  const halfPal = Math.ceil(proj.palette.length / 2);
-  const paletteRow1 = proj.palette.slice(0, halfPal);
-  const paletteRow2 = proj.palette.slice(halfPal);
+  // Split dock into 2 horizontal-scrollable rows cleanly
+  const colCount = Math.max(1, Math.ceil(settings.toolOrder.length / 2));
+  const dockRows: ToolId[][] = [
+    settings.toolOrder.slice(0, colCount),
+    settings.toolOrder.slice(colCount),
+  ];
+
+  const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId) ?? proj.layers[0];
+  const fullSheetComposited = useMemo(
+    () => compositeLayers(proj.layers, proj.width, proj.height),
+    [proj.layers, proj.width, proj.height]
+  );
+  const effectiveFullSheet = useMemo(() => {
+    if (!selection?.floating) return fullSheetComposited;
+    const out = cloneBuffer(fullSheetComposited);
+    blitBuffer(
+      out,
+      proj.width,
+      proj.height,
+      selection.floating.data,
+      selection.floating.width,
+      selection.floating.height,
+      selection.floating.x,
+      selection.floating.y,
+      selection.floating.mask
+    );
+    return out;
+  }, [fullSheetComposited, proj.height, proj.width, selection]);
 
   return (
     <div className="h-full w-full bg-[#0d0e11] text-[#f2f4f7] flex flex-col overflow-hidden select-none">
-      {/* Top Bar + 2-Row Swatch Palette */}
-      <header className="shrink-0 bg-[#12141a] border-b border-white/10 z-20">
-        {/* Compact Utility Row */}
-        <div className="px-2 h-11 flex items-center justify-between gap-1 border-b border-white/5">
-          <div className="flex items-center gap-1 min-w-0">
-            <button
-              type="button"
-              onClick={handleBack}
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-[#cbd5e1] hover:text-white hover:bg-white/5"
-              aria-label="Back to projects"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            <div className="min-w-0 flex items-baseline gap-1.5">
-              <span className="text-xs font-semibold text-[#f2f4f7] truncate max-w-[110px] sm:max-w-[200px]">
-                {proj.name}
-              </span>
-              <span className="text-[11px] font-mono tabular-nums text-[#6f7785] shrink-0">
-                {proj.width}×{proj.height}
-              </span>
-            </div>
-          </div>
+      {/* 1. TOP BAR: Strictly Colors & Palette Controls Only */}
+      <TopPaletteBar
+        palette={proj.palette}
+        activeColor={proj.activeColor}
+        onSelectColor={(hex) => updateProject((p) => ({ ...p, activeColor: hex }))}
+        onOpenColorModal={(tab) => setColorModalTab(tab)}
+      />
 
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={!historyRef.current.canUndo()}
-              onClick={handleUndo}
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[#cbd5e1] disabled:opacity-30 hover:bg-white/5"
-              aria-label="Undo"
-              title="Undo"
-            >
-              <Undo2 className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              disabled={!historyRef.current.canRedo()}
-              onClick={handleRedo}
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[#cbd5e1] disabled:opacity-30 hover:bg-white/5"
-              aria-label="Redo"
-              title="Redo"
-            >
-              <Redo2 className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                updateProject((p) => ({ ...p, isometricGrid: !p.isometricGrid }))
-              }
-              className={`min-w-[36px] min-h-[36px] px-2 flex items-center justify-center gap-1 rounded-lg text-[11px] font-semibold border transition ${
-                proj.isometricGrid
-                  ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                  : 'border-transparent text-[#98a0ad] hover:bg-white/5'
-              }`}
-              title="Toggle 2:1 Isometric Grid"
-            >
-              <span>2:1</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => updateProject((p) => ({ ...p, pixelGrid: !p.pixelGrid }))}
-              className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border transition ${
-                proj.pixelGrid
-                  ? 'bg-white/10 border-white/20 text-white'
-                  : 'border-transparent text-[#98a0ad] hover:bg-white/5'
-              }`}
-              aria-label="Toggle Pixel Grid"
-              title="Pixel Grid"
-            >
-              <Grid className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateSettings({
-                  ...settings,
-                  pushCursorMode: !settings.pushCursorMode,
-                })
-              }
-              className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border transition ${
-                settings.pushCursorMode
-                  ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
-                  : 'border-transparent text-[#98a0ad] hover:bg-white/5'
-              }`}
-              aria-label="Toggle PUSH Cursor Mode"
-              title="Trackpad PUSH Mode"
-            >
-              <Crosshair className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleExportProject}
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[#cbd5e1] hover:text-white hover:bg-white/5"
-              aria-label="Export"
-              title="Export PNG / JSON"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[#cbd5e1] hover:text-white hover:bg-white/5"
-              aria-label="Settings"
-              title="Settings"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* 2-Row Swatch Bar */}
-        <div className="px-2 py-1.5 flex items-center gap-1.5">
-          <div className="flex-1 flex flex-col gap-1 overflow-x-auto no-scrollbar">
-            {[paletteRow1, paletteRow2].map((row, rIdx) => (
-              <div key={rIdx} className="flex items-center gap-1">
-                {row.map((hex) => {
-                  const isActive = proj.activeColor === hex;
-                  return (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => updateProject((p) => ({ ...p, activeColor: hex }))}
-                      className={`w-7 h-6 shrink-0 rounded-md transition relative ${
-                        isActive
-                          ? 'ring-2 ring-white ring-offset-1 ring-offset-[#12141a] scale-105 z-10'
-                          : 'border border-white/15 hover:scale-105'
-                      }`}
-                      style={{ backgroundColor: hex }}
-                      aria-label={`Color ${hex}`}
-                      title={hex}
-                    />
-                  );
-                })}
-                {rIdx === 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setColorModalTab('picker')}
-                    className="w-7 h-6 shrink-0 rounded-md bg-[#1c1f26] border border-white/15 text-[#cbd5e1] flex items-center justify-center hover:text-white"
-                    aria-label="Add or edit color"
-                    title="Add / Edit Color"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setColorModalTab('bulk')}
-            className="h-[52px] px-2.5 shrink-0 rounded-xl bg-[#1c1f26] border border-white/10 text-[#cbd5e1] hover:text-white flex flex-col items-center justify-center gap-0.5"
-            title="Bulk Hex Import"
-            aria-label="Bulk Hex Import"
-          >
-            <Hash className="w-4 h-4 text-[#a3e635]" />
-            <span className="text-[10px] font-semibold">Hex</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Center Viewport */}
+      {/* 2. FLEXIBLE CANVAS VIEWPORT */}
       <main className="relative flex-1 min-h-0 flex flex-col">
         <CanvasStage
           width={proj.width}
@@ -813,95 +1063,447 @@ export const EditorView: React.FC<EditorViewProps> = ({
           pixelPerfect={settings.pixelPerfect}
           isometricGrid={proj.isometricGrid}
           pixelGrid={proj.pixelGrid}
+          gridStyle={settings.gridStyle}
+          gridSpacing={settings.gridSpacing}
+          gridOpacity={settings.gridOpacity}
           pushCursorMode={settings.pushCursorMode}
           shapeKind={settings.shapeKind}
           shapeFilled={settings.shapeFilled}
+          shapeThickness={settings.shapeThickness}
+          cubeEdgeStyle={settings.cubeEdgeStyle}
+          shapeNumericDims={shapeNumericDims}
           autoShade={settings.autoShade}
           castShadow={settings.castShadow}
           lightDirection={proj.lightDirection}
-          shadeMode={shadeMode}
+          shadeMode={settings.shadeMode}
+          shadeToolMode={settings.shadeToolMode}
+          symmetryEnabled={settings.symmetryEnabled}
+          symmetryColumn={settings.symmetryColumn}
           selection={selection}
+          selectionMode={selectionMode}
+          shadowPreviewStamps={shadowPreviewStamps}
+          initialViewport={viewportRef.current}
           pushTriggerCount={pushTriggerCount}
           pushHolding={pushHolding}
+          onViewportChange={(vp) => {
+            viewportRef.current = vp;
+            scheduleSessionPersist(proj, activeTool);
+          }}
           onCursorMove={(x, y) => setCursorCoords({ x, y })}
           onCommitStroke={handleCommitStroke}
           onPickColor={handlePickColor}
           onChangeSelection={setSelection}
+          onEnsureSelectionPixelsFloating={ensureFloatingState}
           onCommitFloatingIfNeeded={commitFloatingIfNeeded}
         />
 
         {/* Toast Feedback (Zero Emojis) */}
         {toast && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-lg bg-[#0d0e11]/90 border border-[#a3e635]/40 text-xs font-medium text-[#f2f4f7] shadow-lg pointer-events-none">
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-lg bg-[#0d0e11]/92 border border-[#a3e635]/40 text-xs font-medium text-[#f2f4f7] shadow-lg pointer-events-none">
             {toast}
           </div>
         )}
 
-        {/* Contextual Floating Controls Above Dock */}
-        <div className="absolute bottom-0 left-0 right-0 pointer-events-none flex flex-col items-center">
-          <div className="w-full pointer-events-auto">
-            {selection ? (
-              <SelectionActionBar
-                selection={selection}
-                hasClipboard={!!clipboard}
-                isometricGrid={proj.isometricGrid}
-                onNudge={handleSelectionNudge}
-                onFlipH={handleSelectionFlipH}
-                onFlipV={handleSelectionFlipV}
-                onRotateCCW={handleSelectionRotateCCW}
-                onRotateCW={handleSelectionRotateCW}
-                onCopy={handleSelectionCopy}
-                onCut={handleSelectionCut}
-                onPaste={handleSelectionPaste}
-                onClear={handleSelectionClear}
-                onSaveToFile={handleSaveSelectionToFile}
-                onSaveToSpriteLibrary={handleSaveSelectionToSpriteLibrary}
-                onCommitAndClose={commitFloatingIfNeeded}
-                onCancelSelection={() => setSelection(null)}
+        {/* Standalone Isolated Floating Controls (Bottom-Left: Undo & Redo) */}
+        {!settings.pushCursorMode && (
+          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2.5 pointer-events-none">
+            <button
+              type="button"
+              disabled={!historyRef.current.canUndo()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={handleUndo}
+              className="pointer-events-auto w-10 h-10 rounded-full bg-[#12141a]/90 backdrop-blur-md border border-white/15 text-[#f2f4f7] shadow-lg flex items-center justify-center disabled:opacity-30 active:scale-95 transition"
+              aria-label="Undo"
+              title="Undo"
+            >
+              <Undo2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              disabled={!historyRef.current.canRedo()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={handleRedo}
+              className="pointer-events-auto w-10 h-10 rounded-full bg-[#12141a]/90 backdrop-blur-md border border-white/15 text-[#f2f4f7] shadow-lg flex items-center justify-center disabled:opacity-30 active:scale-95 transition"
+              aria-label="Redo"
+              title="Redo"
+            >
+              <Redo2 className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Standalone Isolated Floating Controls (Bottom-Right: Download & Settings) */}
+        <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2.5 pointer-events-none">
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={handleOpenDownload}
+            className="pointer-events-auto w-10 h-10 rounded-full bg-[#12141a]/90 backdrop-blur-md border border-white/15 text-[#a3e635] shadow-lg flex items-center justify-center active:scale-95 transition"
+            aria-label="Download / Export"
+            title="Download / Export PNG"
+          >
+            <Download className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onOpenSettings}
+            className="pointer-events-auto w-10 h-10 rounded-full bg-[#12141a]/90 backdrop-blur-md border border-white/15 text-[#f2f4f7] shadow-lg flex items-center justify-center active:scale-95 transition"
+            aria-label="Settings"
+            title="Settings"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </div>
+      </main>
+
+      {/* 3. STACKED LOWER CONTROLS (Zero Overlap With Canvas or Dock) */}
+      <section className="shrink-0 bg-[#0d0e11] flex flex-col">
+        {/* Contextual Sub-Bar */}
+        {selection ? (
+          <SelectionActionBar
+            selection={selection}
+            selectionMode={selectionMode}
+            hasClipboard={!!clipboard}
+            isometricGrid={proj.isometricGrid}
+            activeColor={proj.activeColor}
+            palette={proj.palette}
+            lightDirection={proj.lightDirection}
+            onChangeMode={handleChangeSelectionMode}
+            onNudge={handleSelectionNudge}
+            onFlipH={handleSelectionFlipH}
+            onFlipV={handleSelectionFlipV}
+            onRotateCCW={handleSelectionRotateCCW}
+            onRotateCW={handleSelectionRotateCW}
+            onCopy={handleSelectionCopy}
+            onCut={handleSelectionCut}
+            onPaste={handleSelectionPaste}
+            onClearClipboard={() => setClipboard(null)}
+            onErase={handleSelectionErase}
+            onOutline={handleSelectionOutline}
+            onShadowPreviewChange={setShadowPreviewCfg}
+            onApplyShadow={handleApplySelectionShadow}
+            onSaveToFile={handleSaveSelectionToFile}
+            onSaveToSpriteLibrary={handleSaveSelectionToSpriteLibrary}
+            onCommitAndClose={commitFloatingIfNeeded}
+            onCancelSelection={() => {
+              setShadowPreviewCfg(null);
+              setSelection(null);
+            }}
+          />
+        ) : openDrawerBar === 'layers' ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1">
+                  {proj.layers.map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      onClick={() => updateProject((p) => ({ ...p, activeLayerId: l.id }))}
+                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold shrink-0 transition ${
+                        l.id === proj.activeLayerId
+                          ? 'bg-[#a3e635] text-[#0d0e11]'
+                          : 'bg-[#1c1f26] text-[#cbd5e1]'
+                      }`}
+                    >
+                      {l.name}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOpenDrawerBar('none')}
+                  className="w-8 h-8 rounded-lg bg-[#1c1f26] text-[#98a0ad] flex items-center justify-center shrink-0"
+                  aria-label="Close layers bar"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleCreateLayer}
+                  className="h-8 px-2.5 rounded-lg bg-[#a3e635]/15 border border-[#a3e635]/40 text-[#a3e635] text-xs font-semibold flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add</span>
+                </button>
+                {activeLayer && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateProject(
+                        (p) => ({
+                          ...p,
+                          layers: p.layers.map((l) =>
+                            l.id === activeLayer.id ? { ...l, visible: !l.visible } : l
+                          ),
+                        }),
+                        true
+                      )
+                    }
+                    className="h-8 px-2.5 rounded-lg bg-[#1c1f26] text-xs text-[#e2e8f0] flex items-center gap-1"
+                  >
+                    {activeLayer.visible ? (
+                      <Eye className="w-3.5 h-3.5" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 opacity-50" />
+                    )}
+                    <span>{activeLayer.visible ? 'Visible' : 'Hidden'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateProject((p) => {
+                      const idx = p.layers.findIndex((l) => l.id === p.activeLayerId);
+                      if (idx < 0 || idx >= p.layers.length - 1) return p;
+                      const next = [...p.layers];
+                      const [item] = next.splice(idx, 1);
+                      next.splice(idx + 1, 0, item);
+                      return { ...p, layers: next };
+                    }, true)
+                  }
+                  className="w-8 h-8 rounded-lg bg-[#1c1f26] text-[#e2e8f0] flex items-center justify-center"
+                  title="Move layer up"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateProject((p) => {
+                      const idx = p.layers.findIndex((l) => l.id === p.activeLayerId);
+                      if (idx <= 0) return p;
+                      const next = [...p.layers];
+                      const [item] = next.splice(idx, 1);
+                      next.splice(idx - 1, 0, item);
+                      return { ...p, layers: next };
+                    }, true)
+                  }
+                  className="w-8 h-8 rounded-lg bg-[#1c1f26] text-[#e2e8f0] flex items-center justify-center"
+                  title="Move layer down"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenDrawerBar('none');
+                    setShowLayersModal(true);
+                  }}
+                  className="h-8 px-2.5 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-semibold text-white flex items-center gap-1 ml-auto"
+                >
+                  <Maximize2 className="w-3.5 h-3.5 text-[#a3e635]" />
+                  <span>Expand</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : openDrawerBar === 'mirror' ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <form
+              onSubmit={handleApplyMirror}
+              className="rounded-2xl bg-[#15171c] border border-[#f472b6]/40 p-2 flex items-center gap-2"
+            >
+              <FlipHorizontal2 className="w-4 h-4 text-[#f472b6] shrink-0 ml-1" />
+              <input
+                type="text"
+                inputMode="numeric"
+                value={symColInput}
+                onChange={(e) => handleSymmetryColChange(e.target.value)}
+                placeholder={`Col (e.g. ${Math.floor(proj.width / 2)})`}
+                autoFocus
+                className="flex-1 min-w-0 h-9 px-2.5 rounded-lg bg-[#0d0e11] border border-white/15 text-xs font-mono tabular-nums text-white placeholder-[#525866] focus:outline-none focus:border-[#f472b6]"
+                aria-label="Mirror column"
               />
-            ) : activeTool === 'shape' && !settings.pushCursorMode ? (
-              <div className="mx-auto w-fit max-w-[96vw] mb-2 px-2 py-1.5 rounded-2xl bg-[#15171c]/95 backdrop-blur-md border border-white/15 shadow-2xl flex items-center gap-1 overflow-x-auto no-scrollbar">
+              <button
+                type="submit"
+                className="h-9 px-3 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold shrink-0"
+              >
+                Mirror
+              </button>
+              {settings.symmetryEnabled && (
+                <button
+                  type="button"
+                  onClick={handleDisableMirror}
+                  className="h-9 px-2.5 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-semibold text-rose-400 shrink-0"
+                >
+                  Off
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setOpenDrawerBar('none')}
+                className="w-9 h-9 rounded-lg bg-[#1c1f26] text-[#98a0ad] flex items-center justify-center shrink-0"
+                aria-label="Close mirror bar"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </form>
+          </div>
+        ) : openDrawerBar === 'grid' ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateProject((p) => ({ ...p, pixelGrid: !p.pixelGrid }));
+                      onUpdateSettings({ ...settings, gridStyle: 'square' });
+                    }}
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
+                      proj.pixelGrid && settings.gridStyle === 'square'
+                        ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
+                        : proj.pixelGrid
+                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
+                          : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                    }`}
+                  >
+                    Square
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateProject((p) => ({ ...p, isometricGrid: !p.isometricGrid }));
+                      onUpdateSettings({ ...settings, gridStyle: 'iso' });
+                    }}
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
+                      proj.isometricGrid
+                        ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
+                        : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                    }`}
+                  >
+                    2:1 Iso
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({
+                        ...settings,
+                        gridStyle: settings.gridStyle === 'guides' ? 'square' : 'guides',
+                      })
+                    }
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
+                      settings.gridStyle === 'guides'
+                        ? 'bg-[#38bdf8] border-[#38bdf8] text-[#0d0e11]'
+                        : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                    }`}
+                  >
+                    Guide Lines
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOpenDrawerBar('none')}
+                  className="w-8 h-8 rounded-lg bg-[#1c1f26] text-[#98a0ad] flex items-center justify-center"
+                  aria-label="Close grid bar"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-3 text-[11px] text-[#98a0ad]">
+                <label className="flex items-center gap-2">
+                  <span className="shrink-0 tabular-nums">Step {settings.gridSpacing}px</span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={32}
+                    value={settings.gridSpacing}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, gridSpacing: Number(e.target.value) })
+                    }
+                    className="w-full accent-[#a3e635]"
+                  />
+                </label>
+                <label className="flex items-center gap-2">
+                  <span className="shrink-0 tabular-nums">Alpha {settings.gridOpacity}%</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={settings.gridOpacity}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, gridOpacity: Number(e.target.value) })
+                    }
+                    className="w-full accent-[#a3e635]"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+        ) : activeTool === 'shape' && !settings.pushCursorMode ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-col gap-1.5">
+              {/* Shape Kinds */}
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
                 {SHAPE_KINDS.map((s) => (
                   <button
                     key={s.id}
                     type="button"
                     onClick={() => onUpdateSettings({ ...settings, shapeKind: s.id })}
-                    className={`min-h-[38px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium shrink-0 transition ${
+                    className={`h-8 px-2.5 rounded-lg flex items-center gap-1 text-xs font-medium shrink-0 transition ${
                       settings.shapeKind === s.id
                         ? 'bg-[#a3e635] text-[#0d0e11] font-bold'
-                        : 'bg-[#1c1f26] text-[#cbd5e1] hover:text-white'
+                        : 'bg-[#1c1f26] text-[#cbd5e1]'
                     }`}
-                    title={s.label}
                   >
-                    <ShapeIcon kind={s.id} className="w-4 h-4" />
+                    <ShapeIcon kind={s.id} className="w-3.5 h-3.5" />
                     <span>{s.label}</span>
                   </button>
                 ))}
-                <div className="w-px h-5 bg-white/10 mx-0.5 shrink-0" />
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateSettings({ ...settings, shapeFilled: !settings.shapeFilled })
-                  }
-                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold shrink-0 border ${
-                    settings.shapeFilled
-                      ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                      : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
-                  }`}
-                >
-                  <span className="flex items-center gap-1">
-                    <Square className="w-3 h-3" />
-                    {settings.shapeFilled ? 'Fill' : 'Line'}
+              </div>
+
+              {/* Contextual Controls Based Strictly on Active Shape */}
+              {settings.shapeKind === 'line' || settings.shapeKind === 'isoLine' ? (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#98a0ad] pl-1">
+                    {settings.shapeKind === 'isoLine' ? 'Iso Step' : 'Row Step'}
                   </span>
-                </button>
-                {settings.shapeKind === 'isoCube' && (
-                  <>
+                  <div className="flex items-center gap-1">
+                    {[1, 2, 3, 4].map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => onUpdateSettings({ ...settings, shapeThickness: t })}
+                        className={`w-9 h-8 rounded-lg text-xs font-mono font-semibold ${
+                          settings.shapeThickness === t
+                            ? 'bg-[#a3e635] text-[#0d0e11]'
+                            : 'bg-[#1c1f26] text-[#cbd5e1]'
+                        }`}
+                        title={`${t} horizontal pixel step per row`}
+                      >
+                        {t}px
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : settings.shapeKind === 'isoCube' ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSettings({ ...settings, shapeFilled: !settings.shapeFilled })
+                      }
+                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 ${
+                        settings.shapeFilled
+                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
+                          : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                      }`}
+                    >
+                      <Square className="w-3 h-3" />
+                      <span>{settings.shapeFilled ? 'Fill' : 'Line'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
                         onUpdateSettings({ ...settings, autoShade: !settings.autoShade })
                       }
-                      className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold shrink-0 border ${
+                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
                         settings.autoShade
                           ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
                           : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
@@ -914,7 +1516,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                       onClick={() =>
                         onUpdateSettings({ ...settings, castShadow: !settings.castShadow })
                       }
-                      className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold shrink-0 border ${
+                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
                         settings.castShadow
                           ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
                           : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
@@ -922,18 +1524,172 @@ export const EditorView: React.FC<EditorViewProps> = ({
                     >
                       Shadow
                     </button>
-                  </>
-                )}
+                  </div>
+                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-1 border-t border-white/5">
+                    {CUBE_EDGE_STYLES.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ ...settings, cubeEdgeStyle: st.id })}
+                        className={`h-7 px-2 rounded-md text-[11px] font-semibold shrink-0 ${
+                          settings.cubeEdgeStyle === st.id
+                            ? 'bg-[#a3e635] text-[#0d0e11]'
+                            : 'bg-[#1c1f26] text-[#cbd5e1]'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={shapeWidthInput}
+                    onChange={(e) => setShapeDimField('w', e.target.value)}
+                    placeholder="W"
+                    className="w-12 h-8 px-2 rounded-lg bg-[#0d0e11] border border-white/10 text-xs font-mono tabular-nums text-white placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
+                  />
+                  <span className="text-xs text-[#6f7785]">×</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={shapeHeightInput}
+                    onChange={(e) => setShapeDimField('h', e.target.value)}
+                    placeholder="H"
+                    className="w-12 h-8 px-2 rounded-lg bg-[#0d0e11] border border-white/10 text-xs font-mono tabular-nums text-white placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!shapeNumericDims}
+                    onClick={handlePlaceNumericShape}
+                    className="h-8 px-2.5 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold disabled:opacity-35"
+                  >
+                    Place
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, shapeFilled: !settings.shapeFilled })
+                    }
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 ml-auto ${
+                      settings.shapeFilled
+                        ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
+                        : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                    }`}
+                  >
+                    <Square className="w-3 h-3" />
+                    <span>{settings.shapeFilled ? 'Fill' : 'Line'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : activeTool === 'shade' && !settings.pushCursorMode ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                {/* 2-Option Swipeable Mode Switch: Brush / Fill */}
+                <div
+                  className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10 touch-none-canvas"
+                  onPointerDown={(e) => {
+                    shadeSwipeStartRef.current = { kind: 'mode', x: e.clientX };
+                  }}
+                  onPointerUp={(e) => {
+                    const start = shadeSwipeStartRef.current;
+                    shadeSwipeStartRef.current = null;
+                    if (!start || start.kind !== 'mode') return;
+                    const dx = e.clientX - start.x;
+                    if (dx > 14) {
+                      onUpdateSettings({ ...settings, shadeToolMode: 'fill' });
+                    } else if (dx < -14) {
+                      onUpdateSettings({ ...settings, shadeToolMode: 'brush' });
+                    }
+                  }}
+                >
+                  {(['brush', 'fill'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => onUpdateSettings({ ...settings, shadeToolMode: m })}
+                      className={`h-7 px-2.5 rounded-md text-xs font-semibold capitalize transition ${
+                        settings.shadeToolMode === m
+                          ? 'bg-[#a3e635] text-[#0d0e11]'
+                          : 'text-[#cbd5e1]'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 2-Option Swipeable Tone Switch: Lighten / Darken */}
+                <div
+                  className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10 touch-none-canvas"
+                  onPointerDown={(e) => {
+                    shadeSwipeStartRef.current = { kind: 'tone', x: e.clientX };
+                  }}
+                  onPointerUp={(e) => {
+                    const start = shadeSwipeStartRef.current;
+                    shadeSwipeStartRef.current = null;
+                    if (!start || start.kind !== 'tone') return;
+                    const dx = e.clientX - start.x;
+                    if (dx > 14) {
+                      onUpdateSettings({ ...settings, shadeMode: 'darken' });
+                    } else if (dx < -14) {
+                      onUpdateSettings({ ...settings, shadeMode: 'lighten' });
+                    }
+                  }}
+                >
+                  {(['lighten', 'darken'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => onUpdateSettings({ ...settings, shadeMode: t })}
+                      className={`h-7 px-2.5 rounded-md text-xs font-semibold capitalize transition ${
+                        settings.shadeMode === t
+                          ? 'bg-[#a3e635] text-[#0d0e11]'
+                          : 'text-[#cbd5e1]'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
               </div>
-            ) : (activeTool === 'pencil' || activeTool === 'eraser' || activeTool === 'shade') &&
-              !settings.pushCursorMode ? (
-              <div className="mx-auto w-fit mb-2 px-2 py-1 rounded-xl bg-[#15171c]/90 backdrop-blur-md border border-white/10 shadow-lg flex items-center gap-1.5">
+
+              <div className="flex items-center gap-1">
                 {[1, 2, 3, 4].map((sz) => (
                   <button
                     key={sz}
                     type="button"
                     onClick={() => onUpdateSettings({ ...settings, brushSize: sz })}
-                    className={`min-w-[34px] h-8 rounded-lg text-xs font-mono tabular-nums font-semibold transition ${
+                    className={`w-8 h-8 rounded-lg text-xs font-mono tabular-nums font-semibold ${
+                      settings.brushSize === sz
+                        ? 'bg-[#a3e635] text-[#0d0e11]'
+                        : 'bg-[#1c1f26] text-[#cbd5e1]'
+                    }`}
+                    title={`Size & strength ${sz}`}
+                  >
+                    {sz}px
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (activeTool === 'pencil' || activeTool === 'eraser') && !settings.pushCursorMode ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 px-2 py-1.5 flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1">
+                {[1, 2, 3, 4].map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => onUpdateSettings({ ...settings, brushSize: sz })}
+                    className={`w-8 h-8 rounded-lg text-xs font-mono tabular-nums font-semibold ${
                       settings.brushSize === sz
                         ? 'bg-[#a3e635] text-[#0d0e11]'
                         : 'bg-[#1c1f26] text-[#cbd5e1]'
@@ -948,144 +1704,201 @@ export const EditorView: React.FC<EditorViewProps> = ({
                     onClick={() =>
                       onUpdateSettings({ ...settings, pixelPerfect: !settings.pixelPerfect })
                     }
-                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border transition ${
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
                       settings.pixelPerfect
                         ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
                         : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
                     }`}
                   >
-                    Pixel-Perfect
+                    Perfect
                   </button>
                 )}
-                {activeTool === 'shade' && (
+              </div>
+            </div>
+          </div>
+        ) : clipboard && !settings.pushCursorMode ? (
+          <div className="mx-auto w-fit px-2 pb-1">
+            <div className="rounded-xl bg-[#15171c] border border-[#a3e635]/40 p-1 flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleSelectionPaste}
+                className="h-8 px-3 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold flex items-center gap-1.5"
+              >
+                <Clipboard className="w-3.5 h-3.5" />
+                <span>Paste</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setClipboard(null)}
+                className="w-8 h-8 rounded-lg bg-[#1c1f26] text-[#98a0ad] hover:text-white flex items-center justify-center"
+                aria-label="Clear clipboard"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 4. BOTTOM DOCK: Dedicated PUSH Controls OR Customizable Tool Dock */}
+        <footer className="bg-[#12141a] border-t border-white/10 pb-[env(safe-area-inset-bottom)]">
+          {settings.pushCursorMode ? (
+            <div className="p-2 max-w-xl mx-auto flex flex-col gap-1.5">
+              {/* Top PUSH Strip: Brush Sizes + Undo / Redo + Exit */}
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3, 4].map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => onUpdateSettings({ ...settings, brushSize: sz })}
+                      className={`w-9 h-8 rounded-lg text-xs font-mono tabular-nums font-semibold ${
+                        settings.brushSize === sz
+                          ? 'bg-[#a3e635] text-[#0d0e11]'
+                          : 'bg-[#1c1f26] text-[#cbd5e1]'
+                      }`}
+                    >
+                      {sz}px
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() =>
-                      setShadeMode((m) => (m === 'lighten' ? 'darken' : 'lighten'))
-                    }
-                    className="h-8 px-2.5 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-semibold text-[#a3e635]"
+                    disabled={!historyRef.current.canUndo()}
+                    onClick={handleUndo}
+                    className="w-9 h-8 rounded-lg bg-[#1c1f26] border border-white/10 text-[#e2e8f0] flex items-center justify-center disabled:opacity-30"
+                    aria-label="Undo"
                   >
-                    {shadeMode === 'lighten' ? 'Lighten' : 'Darken'}
+                    <Undo2 className="w-4 h-4" />
                   </button>
-                )}
+                  <button
+                    type="button"
+                    disabled={!historyRef.current.canRedo()}
+                    onClick={handleRedo}
+                    className="w-9 h-8 rounded-lg bg-[#1c1f26] border border-white/10 text-[#e2e8f0] flex items-center justify-center disabled:opacity-30"
+                    aria-label="Redo"
+                  >
+                    <Redo2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSettings({ ...settings, pushCursorMode: false })}
+                    className="w-9 h-8 rounded-lg bg-[#1c1f26] border border-white/10 text-[#cbd5e1] flex items-center justify-center"
+                    aria-label="Exit PUSH mode"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
-            ) : null}
-          </div>
-        </div>
-      </main>
 
-      {/* Bottom Dock: Either PUSH Precision Bar OR User-Ordered 2-Row Tool Dock */}
-      <footer className="shrink-0 bg-[#12141a] border-t border-white/10 z-20 pb-[env(safe-area-inset-bottom)]">
-        {settings.pushCursorMode ? (
-          <div className="p-2 max-w-xl mx-auto grid grid-cols-[56px_1fr_56px] gap-2 items-stretch">
-            <div className="flex flex-col gap-1.5">
-              <button
-                type="button"
-                onClick={() => setActiveTool('eraser')}
-                className={`flex-1 min-h-[44px] rounded-xl border flex items-center justify-center transition ${
-                  activeTool === 'eraser'
-                    ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
-                    : 'bg-[#1c1f26] border-white/10 text-[#e2e8f0]'
-                }`}
-                aria-label="Eraser"
-              >
-                <Eraser className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTool('eyedropper')}
-                className={`flex-1 min-h-[44px] rounded-xl border flex items-center justify-center transition ${
-                  activeTool === 'eyedropper'
-                    ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
-                    : 'bg-[#1c1f26] border-white/10 text-[#e2e8f0]'
-                }`}
-                aria-label="Eyedropper"
-              >
-                <Pipette className="w-5 h-5" />
-              </button>
-            </div>
+              {/* Main PUSH Action Pad Row */}
+              <div className="grid grid-cols-[56px_1fr_56px] gap-2 items-stretch">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveTool((t) => (t === 'eraser' ? 'pencil' : 'eraser'))
+                  }
+                  className={`min-h-[64px] rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    activeTool === 'eraser'
+                      ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
+                      : 'bg-[#1c1f26] border-white/10 text-[#e2e8f0]'
+                  }`}
+                  aria-label="Toggle Eraser"
+                  title="Eraser"
+                >
+                  <Eraser className="w-5 h-5" />
+                  <span className="text-[10px] font-medium">Erase</span>
+                </button>
 
-            <button
-              type="button"
-              onPointerDown={() => {
-                setPushHolding(true);
-                setPushTriggerCount((c) => c + 1);
-              }}
-              onPointerUp={() => setPushHolding(false)}
-              onPointerCancel={() => setPushHolding(false)}
-              onPointerLeave={() => setPushHolding(false)}
-              className={`min-h-[94px] rounded-2xl border flex flex-col items-center justify-center gap-1 transition touch-none-canvas ${
-                pushHolding
-                  ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11] scale-[0.99]'
-                  : 'bg-[#f2f4f7] border-white text-[#0d0e11]'
-              }`}
-            >
-              <span className="text-lg font-bold tracking-[0.35em] pl-[0.35em]">PUSH</span>
-              <span className="text-xs font-mono tabular-nums opacity-75">
-                {cursorCoords.x} : {cursorCoords.y} · {getToolDef(activeTool).shortLabel}
-              </span>
-            </button>
+                <button
+                  type="button"
+                  onPointerDown={() => {
+                    setPushHolding(true);
+                    setPushTriggerCount((c) => c + 1);
+                  }}
+                  onPointerUp={() => setPushHolding(false)}
+                  onPointerCancel={() => setPushHolding(false)}
+                  onPointerLeave={() => setPushHolding(false)}
+                  className={`min-h-[64px] rounded-2xl border flex flex-col items-center justify-center gap-0.5 transition touch-none-canvas ${
+                    pushHolding
+                      ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11] scale-[0.99]'
+                      : 'bg-[#f2f4f7] border-white text-[#0d0e11]'
+                  }`}
+                >
+                  <span className="text-base font-bold tracking-[0.35em] pl-[0.35em]">
+                    PUSH
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums opacity-75">
+                    {cursorCoords.x} : {cursorCoords.y} · {getToolDef(activeTool).shortLabel}
+                  </span>
+                </button>
 
-            <div className="flex flex-col gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ ...settings, pushCursorMode: false })
-                }
-                className="flex-1 min-h-[44px] rounded-xl bg-[#1c1f26] border border-white/10 text-[#e2e8f0] flex items-center justify-center"
-                aria-label="Exit PUSH mode"
-              >
-                <X className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                disabled={!historyRef.current.canUndo()}
-                onClick={handleUndo}
-                className="flex-1 min-h-[44px] rounded-xl bg-[#1c1f26] border border-white/10 text-[#e2e8f0] flex items-center justify-center disabled:opacity-30"
-                aria-label="Undo"
-              >
-                <Undo2 className="w-5 h-5" />
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="px-2 py-1.5 max-w-3xl mx-auto flex flex-col gap-1.5">
-            {[toolRow1, toolRow2].map((row, rIdx) => (
-              <div key={rIdx} className="grid grid-cols-6 gap-1.5">
-                {row.map((toolId) => {
-                  const def = getToolDef(toolId);
-                  const isActive = activeTool === toolId;
-                  return (
-                    <button
-                      key={toolId}
-                      type="button"
-                      onClick={() => handleToolClick(toolId)}
-                      className={`min-h-[46px] rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                        isActive
-                          ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
-                          : 'bg-[#1c1f26] border-white/10 text-[#e2e8f0] hover:border-white/25'
-                      }`}
-                      title={def.label}
-                    >
-                      {toolId === 'color' ? (
-                        <span
-                          className="w-4 h-4 rounded-sm border border-black/30"
-                          style={{ backgroundColor: proj.activeColor }}
-                        />
-                      ) : (
-                        <ToolIcon id={toolId} className="w-4 h-4" />
-                      )}
-                      <span className="text-[10px] font-medium leading-none truncate max-w-full px-1">
-                        {def.shortLabel}
-                      </span>
-                    </button>
-                  );
-                })}
+                <button
+                  type="button"
+                  onClick={handlePushSampleColor}
+                  className="min-h-[64px] rounded-xl bg-[#1c1f26] border border-white/10 text-[#e2e8f0] hover:border-white/25 flex flex-col items-center justify-center gap-0.5"
+                  aria-label="Copy color under cursor"
+                  title="Sample Pixel Color"
+                >
+                  <Pipette className="w-5 h-5 text-[#a3e635]" />
+                  <span className="text-[10px] font-medium">Copy</span>
+                </button>
               </div>
-            ))}
-          </div>
-        )}
-      </footer>
+            </div>
+          ) : (
+            <div className="px-2 py-1.5 max-w-3xl mx-auto overflow-x-auto overflow-y-auto max-h-[112px] no-scrollbar">
+              <div className="flex flex-col gap-1.5 min-w-max sm:min-w-full">
+                {dockRows.map((row, rIdx) => (
+                  <div
+                    key={rIdx}
+                    className="grid gap-1.5"
+                    style={{ gridTemplateColumns: `repeat(${colCount}, minmax(50px, 1fr))` }}
+                  >
+                    {row.map((toolId) => {
+                      const def = getToolDef(toolId);
+                      const isActive =
+                        activeTool === toolId ||
+                        (toolId === 'layers' && openDrawerBar === 'layers') ||
+                        (toolId === 'grid' && openDrawerBar === 'grid') ||
+                        (toolId === 'mirror' && (openDrawerBar === 'mirror' || settings.symmetryEnabled)) ||
+                        (toolId === 'push' && settings.pushCursorMode);
+                      const isMirrorAccent =
+                        toolId === 'mirror' && settings.symmetryEnabled && openDrawerBar !== 'mirror';
+                      return (
+                        <button
+                          key={toolId}
+                          type="button"
+                          onClick={() => handleToolClick(toolId)}
+                          className={`min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                            isMirrorAccent
+                              ? 'bg-[#f472b6]/15 border-[#f472b6]/60 text-[#f472b6]'
+                              : isActive
+                                ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
+                                : 'bg-[#1c1f26] border-white/10 text-[#e2e8f0] hover:border-white/25'
+                          }`}
+                          title={def.label}
+                        >
+                          {toolId === 'color' ? (
+                            <span
+                              className="w-4 h-4 rounded-sm border border-black/30"
+                              style={{ backgroundColor: proj.activeColor }}
+                            />
+                          ) : (
+                            <ToolIcon id={toolId} className="w-4 h-4" />
+                          )}
+                          <span className="text-[10px] font-medium leading-none truncate max-w-full px-0.5">
+                            {def.shortLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </footer>
+      </section>
 
       {/* Modals & Drawers */}
       {colorModalTab && (
@@ -1142,7 +1955,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
         />
       )}
 
-      {showLayersDrawer && (
+      {showLayersModal && (
         <LayersDrawer
           layers={proj.layers}
           activeLayerId={proj.activeLayerId}
@@ -1236,19 +2049,22 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onUpdateSettings({ ...settings, castShadow: !settings.castShadow })
           }
           onApplyGroundShadow={handleApplyGroundShadow}
-          onClose={() => setShowLayersDrawer(false)}
+          onClose={() => setShowLayersModal(false)}
         />
       )}
 
-      {exportPayload && (
+      {exportModalState && (
         <ExportModal
-          title={exportPayload.title}
-          defaultFilename={exportPayload.filename}
-          width={exportPayload.width}
-          height={exportPayload.height}
-          buffer={exportPayload.buffer}
-          projectForJson={exportPayload.projectForJson}
-          onClose={() => setExportPayload(null)}
+          title={exportModalState.title}
+          defaultFilename={exportModalState.filename}
+          selectionTarget={exportModalState.selectionTarget}
+          fullSheetTarget={{
+            width: proj.width,
+            height: proj.height,
+            buffer: effectiveFullSheet,
+            project: proj,
+          }}
+          onClose={() => setExportModalState(null)}
         />
       )}
     </div>

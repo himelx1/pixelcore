@@ -6,10 +6,17 @@ import { Project } from '../core/types';
 interface ExportModalProps {
   title: string;
   defaultFilename: string;
-  width: number;
-  height: number;
-  buffer: Uint8ClampedArray;
-  projectForJson?: Project;
+  selectionTarget?: {
+    width: number;
+    height: number;
+    buffer: Uint8ClampedArray;
+  };
+  fullSheetTarget: {
+    width: number;
+    height: number;
+    buffer: Uint8ClampedArray;
+    project: Project;
+  };
   onClose: () => void;
 }
 
@@ -18,18 +25,25 @@ const SCALES = [1, 2, 4, 8, 16];
 export const ExportModal: React.FC<ExportModalProps> = ({
   title,
   defaultFilename,
-  width,
-  height,
-  buffer,
-  projectForJson,
+  selectionTarget,
+  fullSheetTarget,
   onClose,
 }) => {
+  const [scope, setScope] = useState<'selection' | 'sheet'>(
+    selectionTarget ? 'selection' : 'sheet'
+  );
   const [scale, setScale] = useState(4);
   const [format, setFormat] = useState<'png' | 'json'>('png');
   const [filename, setFilename] = useState(defaultFilename);
   const [saving, setSaving] = useState(false);
 
-  const previewUrl = useMemo(() => bufferToDataUrl(buffer, width, height, 1), [buffer, width, height]);
+  const activeTarget =
+    scope === 'selection' && selectionTarget ? selectionTarget : fullSheetTarget;
+
+  const previewUrl = useMemo(
+    () => bufferToDataUrl(activeTarget.buffer, activeTarget.width, activeTarget.height, 1),
+    [activeTarget.buffer, activeTarget.width, activeTarget.height]
+  );
 
   const handleDownload = async () => {
     setSaving(true);
@@ -37,40 +51,47 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       const safeName = (filename.trim() || 'pixelcore-export').replace(/[^a-zA-Z0-9_-]/g, '_');
 
       if (format === 'png') {
-        const blob = await exportScaledPngBlob(buffer, width, height, scale);
+        const blob = await exportScaledPngBlob(
+          activeTarget.buffer,
+          activeTarget.width,
+          activeTarget.height,
+          scale
+        );
         if (!blob) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${safeName}_${width * scale}x${height * scale}.png`;
+        a.download = `${safeName}_${activeTarget.width * scale}x${activeTarget.height * scale}.png`;
         document.body.appendChild(a);
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
       } else {
-        const payload = projectForJson
-          ? {
-              format: 'pixelcore-v1',
-              name: safeName,
-              width: projectForJson.width,
-              height: projectForJson.height,
-              isometricGrid: projectForJson.isometricGrid,
-              palette: projectForJson.palette,
-              layers: projectForJson.layers.map((l) => ({
-                id: l.id,
-                name: l.name,
-                visible: l.visible,
-                opacity: l.opacity,
-                rgba: Array.from(l.data),
-              })),
-            }
-          : {
-              format: 'pixelcore-sprite-v1',
-              name: safeName,
-              width,
-              height,
-              rgba: Array.from(buffer),
-            };
+        const p = fullSheetTarget.project;
+        const payload =
+          scope === 'sheet'
+            ? {
+                format: 'pixelcore-v1',
+                name: safeName,
+                width: p.width,
+                height: p.height,
+                isometricGrid: p.isometricGrid,
+                palette: p.palette,
+                layers: p.layers.map((l) => ({
+                  id: l.id,
+                  name: l.name,
+                  visible: l.visible,
+                  opacity: l.opacity,
+                  rgba: Array.from(l.data),
+                })),
+              }
+            : {
+                format: 'pixelcore-sprite-v1',
+                name: safeName,
+                width: activeTarget.width,
+                height: activeTarget.height,
+                rgba: Array.from(activeTarget.buffer),
+              };
         const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -89,7 +110,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-xs p-0 sm:p-4">
-      <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-[#15171c] border border-white/10 p-4 pb-6 sm:p-5 flex flex-col gap-4 shadow-2xl">
+      <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-[#15171c] border border-white/10 p-4 pb-6 sm:p-5 flex flex-col gap-3.5 shadow-2xl max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-[#f2f4f7]">{title}</h2>
           <button
@@ -101,6 +122,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Selection Only vs Full Sheet */}
+        {selectionTarget && (
+          <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0d0e11] border border-white/10">
+            <button
+              type="button"
+              onClick={() => setScope('selection')}
+              className={`min-h-[38px] rounded-lg text-xs font-semibold transition ${
+                scope === 'selection' ? 'bg-[#a3e635] text-[#0d0e11]' : 'text-[#98a0ad]'
+              }`}
+            >
+              Selection ({selectionTarget.width}×{selectionTarget.height})
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope('sheet')}
+              className={`min-h-[38px] rounded-lg text-xs font-semibold transition ${
+                scope === 'sheet' ? 'bg-[#a3e635] text-[#0d0e11]' : 'text-[#98a0ad]'
+              }`}
+            >
+              Full Sheet ({fullSheetTarget.width}×{fullSheetTarget.height})
+            </button>
+          </div>
+        )}
 
         {/* Live Pixel Preview */}
         <div
@@ -124,11 +169,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         {/* Dimensions */}
         <div className="flex items-center justify-between text-xs text-[#98a0ad] tabular-nums">
           <span>
-            Source: {width}×{height} px
+            Source: {activeTarget.width}×{activeTarget.height} px
           </span>
           {format === 'png' && (
             <span className="text-[#a3e635] font-medium">
-              Output: {width * scale}×{height * scale} px
+              Output: {activeTarget.width * scale}×{activeTarget.height * scale} px
             </span>
           )}
         </div>
@@ -142,7 +187,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 key={fmt}
                 type="button"
                 onClick={() => setFormat(fmt)}
-                className={`min-h-[42px] rounded-xl border text-xs font-bold uppercase transition ${
+                className={`min-h-[40px] rounded-xl border text-xs font-bold uppercase transition ${
                   format === fmt
                     ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
                     : 'bg-[#0d0e11] border-white/10 text-[#cbd5e1]'

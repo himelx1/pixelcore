@@ -118,6 +118,36 @@ export const ToolIcon: React.FC<{ id: ToolId; className?: string }> = ({
           <path d="M12 18l7-3.5" />
         </svg>
       );
+    case 'grid':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <path d="M3 9h18" />
+          <path d="M3 15h18" />
+          <path d="M9 3v18" />
+          <path d="M15 3v18" />
+        </svg>
+      );
+    case 'mirror':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+          <path d="M12 3v18" />
+          <path d="M8 7H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h3" />
+          <path d="M16 7h3a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-3" />
+          <path d="M6 12h12" strokeDasharray="2 2" />
+        </svg>
+      );
+    case 'push':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+          <circle cx="12" cy="12" r="7" />
+          <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+          <path d="M12 2v3" />
+          <path d="M12 19v3" />
+          <path d="M2 12h3" />
+          <path d="M19 12h3" />
+        </svg>
+      );
     case 'pan':
       return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
@@ -141,6 +171,14 @@ export const ShapeIcon: React.FC<{ kind: ShapeKind; className?: string }> = ({
       return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className={className}>
           <line x1="4" y1="20" x2="20" y2="4" />
+        </svg>
+      );
+    case 'isoLine':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className={className}>
+          <line x1="3" y1="16" x2="21" y2="7" />
+          <circle cx="3" cy="16" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="21" cy="7" r="1.5" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'rect':

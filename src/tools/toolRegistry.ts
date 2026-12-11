@@ -11,7 +11,7 @@ export interface ToolDefinition {
   id: ToolId;
   label: string;
   shortLabel: string;
-  isAction?: boolean; // Opens modal/drawer rather than drawing mode
+  isAction?: boolean; // Opens modal/drawer/bar rather than drawing mode
   supportsSize?: boolean;
   supportsPixelPerfect?: boolean;
   supportsSubOptions?: boolean;
@@ -81,6 +81,24 @@ export const TOOL_REGISTRY: Record<ToolId, ToolDefinition> = {
     shortLabel: 'Shade',
     supportsSize: true,
     supportsSubOptions: true,
+  },
+  grid: {
+    id: 'grid',
+    label: 'Grid & Guides',
+    shortLabel: 'Grid',
+    isAction: true,
+  },
+  mirror: {
+    id: 'mirror',
+    label: 'Mirror Symmetry',
+    shortLabel: 'Mirror',
+    isAction: true,
+  },
+  push: {
+    id: 'push',
+    label: 'PUSH Cursor',
+    shortLabel: 'PUSH',
+    isAction: true,
   },
   pan: {
     id: 'pan',

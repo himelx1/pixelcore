@@ -11,6 +11,30 @@ export class HistoryManager {
     this.redoStack = [];
   }
 
+  load(undo: HistorySnapshot[], redo: HistorySnapshot[]): void {
+    this.undoStack = undo.slice(-this.maxSteps).map((s) => ({
+      activeLayerId: s.activeLayerId,
+      layers: s.layers.map((l) => ({
+        ...l,
+        data: l.data instanceof Uint8ClampedArray ? cloneBuffer(l.data) : new Uint8ClampedArray(l.data),
+      })),
+    }));
+    this.redoStack = redo.slice(-this.maxSteps).map((s) => ({
+      activeLayerId: s.activeLayerId,
+      layers: s.layers.map((l) => ({
+        ...l,
+        data: l.data instanceof Uint8ClampedArray ? cloneBuffer(l.data) : new Uint8ClampedArray(l.data),
+      })),
+    }));
+  }
+
+  exportStacks(): { undoStack: HistorySnapshot[]; redoStack: HistorySnapshot[] } {
+    return {
+      undoStack: this.undoStack.slice(-25),
+      redoStack: this.redoStack.slice(-25),
+    };
+  }
+
   snapshotFrom(layers: Layer[], activeLayerId: string): HistorySnapshot {
     return {
       activeLayerId,

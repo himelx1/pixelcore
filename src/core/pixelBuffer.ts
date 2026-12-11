@@ -1,4 +1,5 @@
-import { Layer, RGBA } from './types';
+import { getShadowOffset } from './isometric';
+import { LightDirection, RGBA } from './types';
 
 export function createBuffer(width: number, height: number): Uint8ClampedArray {
   return new Uint8ClampedArray(width * height * 4);
@@ -71,7 +72,7 @@ export function blendPixelOver(
 }
 
 export function compositeLayers(
-  layers: Layer[],
+  layers: { visible: boolean; opacity: number; data: Uint8ClampedArray }[],
   width: number,
   height: number
 ): Uint8ClampedArray {
@@ -287,6 +288,161 @@ export function rotate90CCW(
     }
   }
   return { width: nw, height: nh, data: out, mask: outMask };
+}
+
+/**
+ * Expands a selection pixel buffer outward by `thickness` (1px or 2px) using morphological dilation,
+ * clamped only to canvas bounds [0, canvasW-1] x [0, canvasH-1], and returns the expanded bounding box & buffer.
+ */
+export function outlineSelectionBuffer(opts: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+  mask?: Uint8Array;
+  canvasW: number;
+  canvasH: number;
+  thickness: 1 | 2;
+  outlineColor: RGBA;
+}): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+  mask?: Uint8Array;
+} {
+  const { x, y, width, height, data, mask, canvasW, canvasH, thickness, outlineColor } = opts;
+  const nx = Math.max(0, x - thickness);
+  const ny = Math.max(0, y - thickness);
+  const maxX = Math.min(canvasW - 1, x + width - 1 + thickness);
+  const maxY = Math.min(canvasH - 1, y + height - 1 + thickness);
+  const nw = Math.max(1, maxX - nx + 1);
+  const nh = Math.max(1, maxY - ny + 1);
+
+  const out = createBuffer(nw, nh);
+  const outMask = mask ? new Uint8Array(nw * nh) : undefined;
+
+  const isOpaqueSrc = (lx: number, ly: number): boolean => {
+    const sx = lx + nx - x;
+    const sy = ly + ny - y;
+    if (sx < 0 || sy < 0 || sx >= width || sy >= height) return false;
+    if (mask && mask[sy * width + sx] === 0) return false;
+    return data[(sy * width + sx) * 4 + 3] > 0;
+  };
+
+  for (let ly = 0; ly < nh; ly++) {
+    for (let lx = 0; lx < nw; lx++) {
+      const sx = lx + nx - x;
+      const sy = ly + ny - y;
+      const dIdx = (ly * nw + lx) * 4;
+
+      if (isOpaqueSrc(lx, ly)) {
+        const sIdx = (sy * width + sx) * 4;
+        out[dIdx] = data[sIdx];
+        out[dIdx + 1] = data[sIdx + 1];
+        out[dIdx + 2] = data[sIdx + 2];
+        out[dIdx + 3] = data[sIdx + 3];
+        if (outMask) outMask[ly * nw + lx] = 1;
+        continue;
+      }
+
+      // Check morphological neighborhood within thickness
+      let hasNeighbor = false;
+      for (let dy = -thickness; dy <= thickness && !hasNeighbor; dy++) {
+        for (let dx = -thickness; dx <= thickness && !hasNeighbor; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const dist = Math.abs(dx) + Math.abs(dy);
+          if (thickness === 1 ? dist === 1 : Math.hypot(dx, dy) <= 2.25) {
+            if (isOpaqueSrc(lx + dx, ly + dy)) {
+              hasNeighbor = true;
+            }
+          }
+        }
+      }
+
+      if (hasNeighbor) {
+        out[dIdx] = outlineColor.r;
+        out[dIdx + 1] = outlineColor.g;
+        out[dIdx + 2] = outlineColor.b;
+        out[dIdx + 3] = outlineColor.a;
+        if (outMask) outMask[ly * nw + lx] = 1;
+      }
+    }
+  }
+
+  return { x: nx, y: ny, width: nw, height: nh, data: out, mask: outMask };
+}
+
+/**
+ * Computes projected cast shadow pixels for a source buffer (selection or layer),
+ * allowing shadows to extend outside original selection bounds (clamped to canvas).
+ */
+export function computeProjectedShadowStamps(opts: {
+  srcX: number;
+  srcY: number;
+  srcW: number;
+  srcH: number;
+  data: Uint8ClampedArray;
+  mask?: Uint8Array;
+  canvasW: number;
+  canvasH: number;
+  lightDirection: LightDirection;
+  distance: number; // 1..12
+  opacityPct: number; // 20..80
+}): { x: number; y: number; color: RGBA }[] {
+  const {
+    srcX,
+    srcY,
+    srcW,
+    srcH,
+    data,
+    mask,
+    canvasW,
+    canvasH,
+    lightDirection,
+    distance,
+    opacityPct,
+  } = opts;
+  const { dx, dy } = getShadowOffset(lightDirection);
+  const shiftX = Math.round((dx * distance) / 2);
+  const shiftY = Math.round(dy * Math.max(1, distance / 2));
+  const shadowAlpha = Math.round((opacityPct / 100) * 255);
+  const shadowColor: RGBA = { r: 10, g: 12, b: 18, a: shadowAlpha };
+
+  const seen = new Set<string>();
+  const stamps: { x: number; y: number; color: RGBA }[] = [];
+
+  for (let row = 0; row < srcH; row++) {
+    for (let col = 0; col < srcW; col++) {
+      if (mask && mask[row * srcW + col] === 0) continue;
+      const a = data[(row * srcW + col) * 4 + 3];
+      if (a <= 15) continue;
+
+      const tx = srcX + col + shiftX;
+      const ty = srcY + row + shiftY;
+      if (tx < 0 || ty < 0 || tx >= canvasW || ty >= canvasH) continue;
+
+      // Skip pixels covered by opaque source artwork itself
+      const inSrcCol = tx - srcX;
+      const inSrcRow = ty - srcY;
+      if (inSrcCol >= 0 && inSrcRow >= 0 && inSrcCol < srcW && inSrcRow < srcH) {
+        const covered =
+          (!mask || mask[inSrcRow * srcW + inSrcCol] === 1) &&
+          data[(inSrcRow * srcW + inSrcCol) * 4 + 3] > 20;
+        if (covered) continue;
+      }
+
+      const key = `${tx},${ty}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        stamps.push({ x: tx, y: ty, color: shadowColor });
+      }
+    }
+  }
+
+  return stamps;
 }
 
 export function bufferToDataUrl(

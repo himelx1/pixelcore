@@ -1,6 +1,6 @@
-import { getIsometricFaceColors, getShadowOffset } from './isometric';
+import { adjustPixelBrightness, getIsometricFaceColors, getShadowOffset } from './isometric';
 import { getPixel, setPixel } from './pixelBuffer';
-import { LightDirection, Point, RGBA, ShapeKind } from './types';
+import { CubeEdgeStyle, LightDirection, Point, RGBA, ShapeKind } from './types';
 
 export function bresenhamLine(x0: number, y0: number, x1: number, y1: number): Point[] {
   const points: Point[] = [];
@@ -29,6 +29,41 @@ export function bresenhamLine(x0: number, y0: number, x1: number, y1: number): P
     }
   }
   return points;
+}
+
+/**
+ * Generates a crisp 2:1 isometric pixel-art line snapped to strict 2px horizontal : 1px vertical
+ * row steps (or vertical pillar / horizontal flat line when aligned).
+ */
+export function isoLinePoints(x0: number, y0: number, x1: number, y1: number): Point[] {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  if (dx === 0 && dy === 0) return [{ x: x0, y: y0 }];
+
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+
+  // Horizontal line
+  if (absDy === 0 || absDx > absDy * 4.5) {
+    return bresenhamLine(x0, y0, x1, y0);
+  }
+  // Vertical isometric pillar line
+  if (absDx === 0 || absDy > absDx * 2.5) {
+    return bresenhamLine(x0, y0, x0, y1);
+  }
+
+  // Exact 2:1 isometric diagonal: 2 horizontal pixels per 1 vertical row
+  const sx = dx >= 0 ? 1 : -1;
+  const sy = dy >= 0 ? 1 : -1;
+  const rows = Math.max(1, Math.round((absDx / 2 + absDy) / 2));
+  const pts: Point[] = [];
+  for (let r = 0; r <= rows; r++) {
+    const ry = y0 + sy * r;
+    const rx0 = x0 + sx * r * 2;
+    const rx1 = rx0 + sx;
+    pts.push({ x: rx0, y: ry }, { x: rx1, y: ry });
+  }
+  return pts;
 }
 
 /**
@@ -143,6 +178,34 @@ export function floodFill(
   return true;
 }
 
+/**
+ * Flood-shade fill: shifts the tonal brightness of an entire contiguous matching-color region.
+ */
+export function floodShadeFill(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  startX: number,
+  startY: number,
+  direction: 1 | -1,
+  intensityStep: number
+): boolean {
+  if (startX < 0 || startY < 0 || startX >= width || startY >= height) return false;
+  const target = getPixel(buf, width, height, startX, startY);
+  if (target.a === 0) return false;
+
+  const shifted = adjustPixelBrightness(target, direction, intensityStep);
+  if (
+    shifted.r === target.r &&
+    shifted.g === target.g &&
+    shifted.b === target.b &&
+    shifted.a === target.a
+  ) {
+    return false;
+  }
+  return floodFill(buf, width, height, startX, startY, shifted);
+}
+
 export interface ShapeOptions {
   kind: ShapeKind;
   x0: number;
@@ -151,6 +214,8 @@ export interface ShapeOptions {
   y1: number;
   color: RGBA;
   filled: boolean;
+  thickness?: number; // 1..4 horizontal row pixel step for line & isoLine
+  cubeEdgeStyle?: CubeEdgeStyle;
   autoShade: boolean;
   castShadow: boolean;
   lightDirection: LightDirection;
@@ -161,12 +226,53 @@ export interface ShapeOptions {
  * making live preview and final commit identical.
  */
 export function computeShapePixels(opts: ShapeOptions): { x: number; y: number; color: RGBA }[] {
-  const { kind, x0, y0, x1, y1, color, filled, autoShade, castShadow, lightDirection } = opts;
+  const {
+    kind,
+    x0,
+    y0,
+    x1,
+    y1,
+    color,
+    filled,
+    thickness = 1,
+    cubeEdgeStyle = '3-edge',
+    autoShade,
+    castShadow,
+    lightDirection,
+  } = opts;
   const out: { x: number; y: number; color: RGBA }[] = [];
   const seen = new Map<string, RGBA>();
 
   const put = (x: number, y: number, c: RGBA) => {
     seen.set(`${x},${y}`, c);
+  };
+
+  // Horizontal row step stamp: `rowStepWidth` horizontal pixels along a single row (no extra vertical column bloat)
+  const putRowStep = (cx: number, cy: number, rowStepWidth: number, c: RGBA) => {
+    const startOffset = -Math.floor((rowStepWidth - 1) / 2);
+    for (let dx = 0; dx < rowStepWidth; dx++) {
+      put(cx + startOffset + dx, cy, c);
+    }
+  };
+
+  // Strict 2-pixel horizontal isometric step edge rasterizer
+  const drawIsoEdge = (ax: number, ay: number, bx: number, by: number, c: RGBA) => {
+    if (ax === bx) {
+      const sy = by >= ay ? 1 : -1;
+      for (let y = ay; sy > 0 ? y <= by : y >= by; y += sy) {
+        put(ax, y, c);
+      }
+      return;
+    }
+    const sy = by >= ay ? 1 : -1;
+    const sx = bx >= ax ? 1 : -1;
+    const rows = Math.max(1, Math.abs(by - ay));
+    for (let r = 0; r <= rows; r++) {
+      const y = ay + sy * r;
+      const xStart = ax + sx * Math.round((r / rows) * Math.abs(bx - ax));
+      put(xStart, y, c);
+      put(xStart + sx, y, c);
+    }
   };
 
   const minX = Math.min(x0, x1);
@@ -176,7 +282,36 @@ export function computeShapePixels(opts: ShapeOptions): { x: number; y: number; 
 
   if (kind === 'line') {
     for (const p of bresenhamLine(x0, y0, x1, y1)) {
-      put(p.x, p.y, color);
+      putRowStep(p.x, p.y, thickness, color);
+    }
+  } else if (kind === 'isoLine') {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    const step = Math.max(1, Math.min(4, thickness));
+    if (absDx === 0 && absDy === 0) {
+      putRowStep(x0, y0, step, color);
+    } else if (absDy === 0 || absDx > absDy * 4.5) {
+      for (const p of bresenhamLine(x0, y0, x1, y0)) {
+        put(p.x, p.y, color);
+      }
+    } else if (absDx === 0 || absDy > absDx * 2.5) {
+      for (const p of bresenhamLine(x0, y0, x0, y1)) {
+        putRowStep(p.x, p.y, step, color);
+      }
+    } else {
+      // Exact horizontal row step (`step` horizontal pixels per 1px vertical row)
+      const sx = dx >= 0 ? 1 : -1;
+      const sy = dy >= 0 ? 1 : -1;
+      const rows = Math.max(1, Math.round((absDx / step + absDy) / 2));
+      for (let r = 0; r <= rows; r++) {
+        const ry = y0 + sy * r;
+        const rx = x0 + sx * r * step;
+        for (let i = 0; i < step; i++) {
+          put(rx + sx * i, ry, color);
+        }
+      }
     }
   } else if (kind === 'rect') {
     for (let y = minY; y <= maxY; y++) {
@@ -212,81 +347,144 @@ export function computeShapePixels(opts: ShapeOptions): { x: number; y: number; 
       }
     }
   } else if (kind === 'isoDiamond') {
-    // 2:1 isometric diamond inside bounding box, snapped so width = 4*r, height = 2*r (or derived from drag)
-    const halfW = Math.max(1, Math.floor((maxX - minX) / 2));
-    const halfH = Math.max(1, Math.floor(halfW / 2));
+    // Enforce exact 2-pixel horizontal isometric diamond geometry
+    const halfH = Math.max(1, Math.floor((maxX - minX) / 4));
+    const halfW = halfH * 2;
     const cx = Math.round((minX + maxX) / 2);
     const cy = Math.round((minY + maxY) / 2);
 
     for (let dy = -halfH; dy <= halfH; dy++) {
-      const span = Math.round((1 - Math.abs(dy) / (halfH + 0.001)) * halfW);
+      const span = (halfH - Math.abs(dy)) * 2;
       if (filled) {
         for (let dx = -span; dx <= span; dx++) {
           put(cx + dx, cy + dy, color);
         }
+      } else if (Math.abs(dy) === halfH) {
+        put(cx, cy + dy, color);
+        put(cx + 1, cy + dy, color);
       } else {
-        const prevSpan =
-          Math.abs(dy) === halfH
-            ? 0
-            : Math.round((1 - (Math.abs(dy) + 1) / (halfH + 0.001)) * halfW);
-        const edgeStart = Math.max(0, prevSpan);
-        for (let dx = edgeStart; dx <= span; dx++) {
-          put(cx + dx, cy + dy, color);
-          put(cx - dx, cy + dy, color);
-        }
-        if (Math.abs(dy) === halfH) {
-          put(cx, cy + dy, color);
-        }
+        put(cx - span, cy + dy, color);
+        put(cx - span + 1, cy + dy, color);
+        put(cx + span, cy + dy, color);
+        put(cx + span - 1, cy + dy, color);
       }
     }
   } else if (kind === 'isoCube') {
-    // Crisp 2:1 isometric cube with shaded top, left, right faces and optional cast shadow
+    // Enforce strict 2-pixel horizontal steps (halfW = halfH * 2)
     const spanX = Math.max(4, maxX - minX);
-    const halfW = Math.max(2, Math.floor(spanX / 2));
-    const halfH = Math.max(1, Math.floor(halfW / 2));
+    const halfH = Math.max(1, Math.floor(spanX / 4));
+    const halfW = halfH * 2;
     const extrudeH = Math.max(2, Math.round(Math.max(halfW, (maxY - minY) * 0.55)));
     const cx = Math.round((minX + maxX) / 2);
     const topCy = minY + halfH;
 
     const faces = getIsometricFaceColors(color, lightDirection, autoShade);
 
-    // Optional ground shadow cast behind/beside base
     if (castShadow) {
       const { dx: sdx, dy: sdy } = getShadowOffset(lightDirection);
       const baseCy = topCy + extrudeH;
       const shCx = cx + sdx * Math.max(1, Math.round(halfH * 0.6));
       const shCy = baseCy + sdy * Math.max(1, Math.round(halfH * 0.35)) + halfH;
       for (let dy = -halfH; dy <= halfH; dy++) {
-        const rowSpan = Math.round((1 - Math.abs(dy) / (halfH + 0.001)) * halfW);
+        const rowSpan = (halfH - Math.abs(dy)) * 2;
         for (let dx = -rowSpan; dx <= rowSpan; dx++) {
           put(shCx + dx, shCy + dy, faces.shadow);
         }
       }
     }
 
-    // Left vertical face (from -halfW to 0)
-    for (let dx = -halfW; dx <= 0; dx++) {
-      const yOffset = Math.round(((halfW + dx) / halfW) * halfH);
-      const startY = topCy + yOffset;
-      for (let h = 0; h < extrudeH; h++) {
-        put(cx + dx, startY + h, faces.left);
+    const vTop = { x: cx, y: topCy - halfH };
+    const vLeft = { x: cx - halfW, y: topCy };
+    const vRight = { x: cx + halfW, y: topCy };
+    const vCenter = { x: cx, y: topCy + halfH };
+    const vBotLeft = { x: cx - halfW, y: topCy + extrudeH - 1 };
+    const vBotRight = { x: cx + halfW, y: topCy + extrudeH - 1 };
+    const vBottom = { x: cx, y: topCy + halfH + extrudeH - 1 };
+
+    if (filled) {
+      for (let dx = -halfW; dx <= 0; dx++) {
+        const yOffset = Math.round(((halfW + dx) / halfW) * halfH);
+        const startY = topCy + yOffset;
+        for (let h = 0; h < extrudeH; h++) {
+          put(cx + dx, startY + h, faces.left);
+        }
+      }
+      for (let dx = 1; dx <= halfW; dx++) {
+        const yOffset = Math.round(((halfW - dx) / halfW) * halfH);
+        const startY = topCy + yOffset;
+        for (let h = 0; h < extrudeH; h++) {
+          put(cx + dx, startY + h, faces.right);
+        }
+      }
+      for (let dy = -halfH; dy <= halfH; dy++) {
+        const rowSpan = (halfH - Math.abs(dy)) * 2;
+        for (let dx = -rowSpan; dx <= rowSpan; dx++) {
+          put(cx + dx, topCy + dy, faces.top);
+        }
       }
     }
 
-    // Right vertical face (from 0 to +halfW)
-    for (let dx = 1; dx <= halfW; dx++) {
-      const yOffset = Math.round(((halfW - dx) / halfW) * halfH);
-      const startY = topCy + yOffset;
-      for (let h = 0; h < extrudeH; h++) {
-        put(cx + dx, startY + h, faces.right);
-      }
-    }
+    const edgeCol = filled ? faces.edge : color;
+    const highlightCol: RGBA = {
+      r: Math.min(255, faces.top.r + 35),
+      g: Math.min(255, faces.top.g + 35),
+      b: Math.min(255, faces.top.b + 35),
+      a: color.a,
+    };
 
-    // Top diamond face (drawn last so top ridge sits cleanly)
-    for (let dy = -halfH; dy <= halfH; dy++) {
-      const rowSpan = Math.round((1 - Math.abs(dy) / (halfH + 0.001)) * halfW);
-      for (let dx = -rowSpan; dx <= rowSpan; dx++) {
-        put(cx + dx, topCy + dy, faces.top);
+    const drawOuterRim = (c: RGBA) => {
+      drawIsoEdge(vTop.x, vTop.y, vRight.x, vRight.y, c);
+      drawIsoEdge(vRight.x, vRight.y, vBotRight.x, vBotRight.y, c);
+      drawIsoEdge(vBotRight.x, vBotRight.y, vBottom.x, vBottom.y, c);
+      drawIsoEdge(vBottom.x, vBottom.y, vBotLeft.x, vBotLeft.y, c);
+      drawIsoEdge(vBotLeft.x, vBotLeft.y, vLeft.x, vLeft.y, c);
+      drawIsoEdge(vLeft.x, vLeft.y, vTop.x, vTop.y, c);
+    };
+
+    if (!filled || cubeEdgeStyle !== '3-edge') {
+      if (cubeEdgeStyle === '1-edge') {
+        if (!filled) drawOuterRim(edgeCol);
+        drawIsoEdge(vCenter.x, vCenter.y, vBottom.x, vBottom.y, filled ? highlightCol : edgeCol);
+      } else if (cubeEdgeStyle === '2-edge') {
+        if (!filled) drawOuterRim(edgeCol);
+        const accent = filled ? highlightCol : edgeCol;
+        drawIsoEdge(vLeft.x, vLeft.y, vCenter.x, vCenter.y, accent);
+        drawIsoEdge(vCenter.x, vCenter.y, vRight.x, vRight.y, accent);
+      } else if (cubeEdgeStyle === '3-edge') {
+        drawOuterRim(edgeCol);
+        drawIsoEdge(vLeft.x, vLeft.y, vCenter.x, vCenter.y, edgeCol);
+        drawIsoEdge(vCenter.x, vCenter.y, vRight.x, vRight.y, edgeCol);
+        drawIsoEdge(vCenter.x, vCenter.y, vBottom.x, vBottom.y, edgeCol);
+      } else if (cubeEdgeStyle === '4-edge') {
+        const accent = filled ? highlightCol : edgeCol;
+        drawIsoEdge(vTop.x, vTop.y, vRight.x, vRight.y, edgeCol);
+        drawIsoEdge(vRight.x, vRight.y, vCenter.x, vCenter.y, accent);
+        drawIsoEdge(vCenter.x, vCenter.y, vLeft.x, vLeft.y, accent);
+        drawIsoEdge(vLeft.x, vLeft.y, vTop.x, vTop.y, edgeCol);
+        drawIsoEdge(vCenter.x, vCenter.y, vBottom.x, vBottom.y, accent);
+        if (!filled) {
+          drawIsoEdge(vLeft.x, vLeft.y, vBotLeft.x, vBotLeft.y, edgeCol);
+          drawIsoEdge(vBotLeft.x, vBotLeft.y, vBottom.x, vBottom.y, edgeCol);
+          drawIsoEdge(vBottom.x, vBottom.y, vBotRight.x, vBotRight.y, edgeCol);
+          drawIsoEdge(vBotRight.x, vBotRight.y, vRight.x, vRight.y, edgeCol);
+        }
+      } else if (cubeEdgeStyle === '5-edge') {
+        const accent = filled ? highlightCol : edgeCol;
+        if (!filled) {
+          drawIsoEdge(vTop.x, vTop.y, vRight.x, vRight.y, edgeCol);
+          drawIsoEdge(vLeft.x, vLeft.y, vTop.x, vTop.y, edgeCol);
+        }
+        drawIsoEdge(vLeft.x, vLeft.y, vBotLeft.x, vBotLeft.y, accent);
+        drawIsoEdge(vBotLeft.x, vBotLeft.y, vBottom.x, vBottom.y, accent);
+        drawIsoEdge(vBottom.x, vBottom.y, vBotRight.x, vBotRight.y, accent);
+        drawIsoEdge(vBotRight.x, vBotRight.y, vRight.x, vRight.y, accent);
+        drawIsoEdge(vCenter.x, vCenter.y, vBottom.x, vBottom.y, accent);
+      } else if (cubeEdgeStyle === '6-edge') {
+        drawOuterRim(edgeCol);
+        const accent = filled ? highlightCol : edgeCol;
+        drawIsoEdge(vLeft.x, vLeft.y, vCenter.x, vCenter.y, accent);
+        drawIsoEdge(vCenter.x, vCenter.y, vRight.x, vRight.y, accent);
+        drawIsoEdge(vCenter.x, vCenter.y, vBottom.x, vBottom.y, accent);
       }
     }
   }

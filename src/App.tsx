@@ -1,22 +1,57 @@
 import { useEffect, useState } from 'react';
-import { loadSettings, loadSettingsSync, saveSettings } from './core/storage';
-import { AppSettings, Project } from './core/types';
+import {
+  clearEditorSession,
+  getActiveProjectIdSync,
+  getProject,
+  loadEditorSession,
+  loadSettings,
+  loadSettingsSync,
+  saveSettings,
+} from './core/storage';
+import { AppSettings, EditorSessionState, Project } from './core/types';
 import { EditorView } from './ui/EditorView';
 import { HomeView } from './ui/HomeView';
 import { SettingsView } from './ui/SettingsView';
 import { SplashView } from './ui/SplashView';
 import { OfflineIndicator } from './ui/usePWAInstall';
 
-type Screen = 'splash' | 'home' | 'editor' | 'settings';
+type Screen = 'booting' | 'splash' | 'home' | 'editor' | 'settings';
 
 export default function App() {
-  const [screen, setScreen] = useState<Screen>('splash');
+  const [screen, setScreen] = useState<Screen>(() =>
+    getActiveProjectIdSync() ? 'booting' : 'splash'
+  );
   const [returnScreen, setReturnScreen] = useState<'home' | 'editor'>('home');
   const [settings, setSettings] = useState<AppSettings>(() => loadSettingsSync());
   const [activeProject, setActiveProject] = useState<Project | null>(null);
+  const [restoredSession, setRestoredSession] = useState<EditorSessionState | null>(null);
 
   useEffect(() => {
-    loadSettings().then(setSettings);
+    let cancelled = false;
+    (async () => {
+      const [loadedSettings, session] = await Promise.all([
+        loadSettings(),
+        loadEditorSession(),
+      ]);
+      if (cancelled) return;
+      setSettings(loadedSettings);
+
+      const sessionProjId = session?.activeProjectId ?? getActiveProjectIdSync();
+      if (sessionProjId) {
+        const proj = await getProject(sessionProjId);
+        if (cancelled) return;
+        if (proj) {
+          setActiveProject(proj);
+          setRestoredSession(session);
+          setScreen('editor');
+          return;
+        }
+      }
+      setScreen((cur) => (cur === 'booting' ? 'splash' : cur));
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleUpdateSettings = (next: AppSettings) => {
@@ -25,6 +60,7 @@ export default function App() {
   };
 
   const handleOpenProject = (proj: Project) => {
+    setRestoredSession(null);
     setActiveProject(proj);
     setScreen('editor');
   };
@@ -34,9 +70,16 @@ export default function App() {
     setScreen('settings');
   };
 
+  const handleOpenHomeWork = async () => {
+    await clearEditorSession();
+    setScreen('home');
+  };
+
   return (
     <div className="h-full w-full bg-[#0d0e11]">
       <OfflineIndicator />
+
+      {screen === 'booting' && <div className="h-full w-full bg-[#0d0e11]" />}
 
       {screen === 'splash' && <SplashView onContinue={() => setScreen('home')} />}
 
@@ -52,10 +95,10 @@ export default function App() {
         <EditorView
           key={activeProject.id}
           project={activeProject}
+          initialSession={restoredSession}
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
           onProjectSaved={(updated) => setActiveProject(updated)}
-          onBackHome={() => setScreen('home')}
           onOpenSettings={() => handleOpenSettings('editor')}
         />
       )}
@@ -63,7 +106,10 @@ export default function App() {
       {screen === 'settings' && (
         <SettingsView
           settings={settings}
+          activeProject={activeProject}
           onUpdateSettings={handleUpdateSettings}
+          onOpenProject={handleOpenProject}
+          onOpenHomeWork={handleOpenHomeWork}
           onBack={() => setScreen(returnScreen)}
         />
       )}

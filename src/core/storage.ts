@@ -1,13 +1,15 @@
 import { DEFAULT_PALETTE } from './isometric';
 import { bufferToDataUrl, cloneBuffer, compositeLayers, createBuffer } from './pixelBuffer';
-import { AppSettings, Layer, Project, SpriteItem, ToolId } from './types';
+import { AppSettings, EditorSessionState, Layer, Project, SpriteItem, ToolId } from './types';
 
 const DB_NAME = 'pixelcore_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_SPRITES = 'sprites';
 const STORE_SETTINGS = 'settings';
+const STORE_SESSION = 'session';
 const SETTINGS_LS_KEY = 'pixelcore_settings_v1';
+const ACTIVE_PROJECT_LS_KEY = 'pixelcore_active_project_id';
 
 export const DEFAULT_TOOL_ORDER: ToolId[] = [
   'color',
@@ -21,6 +23,9 @@ export const DEFAULT_TOOL_ORDER: ToolId[] = [
   'sprite',
   'layers',
   'shade',
+  'grid',
+  'mirror',
+  'push',
   'pan',
 ];
 
@@ -33,9 +38,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
   brushSize: 1,
   shapeKind: 'isoCube',
   shapeFilled: true,
+  shapeThickness: 1,
+  cubeEdgeStyle: '3-edge',
   autoShade: true,
   castShadow: false,
   lightDirection: 'top-left',
+  gridStyle: 'iso',
+  gridSpacing: 8,
+  gridOpacity: 24,
+  shadeMode: 'lighten',
+  shadeToolMode: 'brush',
+  symmetryEnabled: false,
+  symmetryColumn: null,
 };
 
 function openDB(): Promise<IDBDatabase> {
@@ -51,6 +65,9 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_SETTINGS)) {
         db.createObjectStore(STORE_SETTINGS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_SESSION)) {
+        db.createObjectStore(STORE_SESSION, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -214,7 +231,6 @@ export async function deleteUserSprite(id: string): Promise<void> {
 // Settings Store (IndexedDB + localStorage sync for instant read)
 function mergeSettings(raw: Partial<AppSettings> | null | undefined): AppSettings {
   const base = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
-  // Ensure toolOrder always contains all valid tools exactly once
   const validSet = new Set<ToolId>(DEFAULT_TOOL_ORDER);
   const seen = new Set<ToolId>();
   const cleanedOrder: ToolId[] = [];
@@ -282,4 +298,66 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     // ignore db error if localStorage succeeded
   }
   return merged;
+}
+
+// Active Editor Session Persistence (survives page refresh)
+export function getActiveProjectIdSync(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_PROJECT_LS_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveProjectIdSync(id: string | null): void {
+  try {
+    if (id) localStorage.setItem(ACTIVE_PROJECT_LS_KEY, id);
+    else localStorage.removeItem(ACTIVE_PROJECT_LS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function saveEditorSession(session: EditorSessionState): Promise<void> {
+  setActiveProjectIdSync(session.activeProjectId);
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_SESSION, 'readwrite');
+      tx.objectStore(STORE_SESSION).put(session);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadEditorSession(): Promise<EditorSessionState | null> {
+  try {
+    const db = await openDB();
+    return await new Promise<EditorSessionState | null>((resolve) => {
+      const tx = db.transaction(STORE_SESSION, 'readonly');
+      const req = tx.objectStore(STORE_SESSION).get('active_session');
+      req.onsuccess = () => resolve((req.result as EditorSessionState | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearEditorSession(): Promise<void> {
+  setActiveProjectIdSync(null);
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_SESSION, 'readwrite');
+      tx.objectStore(STORE_SESSION).delete('active_session');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
 }

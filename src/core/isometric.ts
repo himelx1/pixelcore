@@ -59,6 +59,55 @@ export function rgbaToHex({ r, g, b, a }: RGBA): string {
 }
 
 /**
+ * Computes perceived luminance L = 0.299R + 0.587G + 0.114B.
+ * Returns '#111114' when bright (L > 140) and '#FFFFFF' when dark (L <= 140).
+ */
+export function getContrastDotColor(hex: string): string {
+  const { r, g, b, a } = hexToRgba(hex);
+  if (a < 90) return '#FFFFFF';
+  const L = 0.299 * r + 0.587 * g + 0.114 * b;
+  return L > 140 ? '#111114' : '#FFFFFF';
+}
+
+/**
+ * Generates lighter tonal steps (left), base (center), and darker tonal steps (right)
+ * for double-tap swatch shade dropdowns.
+ */
+export function getSwatchShades(baseHex: string, stepsEachSide = 3): string[] {
+  const rgba = hexToRgba(baseHex);
+  const { h, s, v } = rgbToHsv(rgba.r, rgba.g, rgba.b);
+  const out: string[] = [];
+
+  for (let i = stepsEachSide; i >= 1; i--) {
+    const dv = i * 11;
+    const ds = -i * 6;
+    const dh = -i * 4;
+    const rgb = hsvToRgb(
+      h + dh,
+      Math.max(4, Math.min(100, s + ds)),
+      Math.min(100, v + dv)
+    );
+    out.push(rgbaToHex({ ...rgb, a: rgba.a }));
+  }
+
+  out.push(normalizeHex(baseHex) ?? baseHex);
+
+  for (let i = 1; i <= stepsEachSide; i++) {
+    const dv = -i * 12;
+    const ds = i * 5;
+    const dh = i * 5;
+    const rgb = hsvToRgb(
+      h + dh,
+      Math.max(0, Math.min(100, s + ds)),
+      Math.max(4, v + dv)
+    );
+    out.push(rgbaToHex({ ...rgb, a: rgba.a }));
+  }
+
+  return out;
+}
+
+/**
  * Parses bulk hex strings separated by newlines, spaces, commas, or semicolons.
  * Example: "#727627, #626261 #727272"
  */
@@ -148,16 +197,23 @@ export function getIsometricFaceColors(
   baseRgba: RGBA,
   lightDir: LightDirection,
   autoShade: boolean
-): { top: RGBA; left: RGBA; right: RGBA; shadow: RGBA } {
+): { top: RGBA; left: RGBA; right: RGBA; edge: RGBA; shadow: RGBA } {
   const shadow: RGBA = {
-    r: Math.max(12, Math.round(baseRgba.r * 0.22)),
-    g: Math.max(14, Math.round(baseRgba.g * 0.22)),
-    b: Math.max(20, Math.round(baseRgba.b * 0.28)),
-    a: Math.round(baseRgba.a * 0.45),
+    r: Math.max(12, Math.round(baseRgba.r * 0.2)),
+    g: Math.max(14, Math.round(baseRgba.g * 0.2)),
+    b: Math.max(20, Math.round(baseRgba.b * 0.26)),
+    a: Math.round(baseRgba.a * 0.48),
+  };
+
+  const edge: RGBA = {
+    r: Math.max(8, Math.round(baseRgba.r * 0.35)),
+    g: Math.max(8, Math.round(baseRgba.g * 0.35)),
+    b: Math.max(12, Math.round(baseRgba.b * 0.42)),
+    a: baseRgba.a,
   };
 
   if (!autoShade) {
-    return { top: baseRgba, left: baseRgba, right: baseRgba, shadow };
+    return { top: baseRgba, left: baseRgba, right: baseRgba, edge, shadow };
   }
 
   const { h, s, v } = rgbToHsv(baseRgba.r, baseRgba.g, baseRgba.b);
@@ -171,7 +227,6 @@ export function getIsometricFaceColors(
     return { ...rgb, a: baseRgba.a };
   };
 
-  // Top face is always brightest when light comes from top; dim slightly if bottom light
   const isTopLit = lightDir === 'top-left' || lightDir === 'top-right';
   const isLeftLit = lightDir === 'top-left' || lightDir === 'bottom-left';
 
@@ -179,16 +234,50 @@ export function getIsometricFaceColors(
   const left = isLeftLit ? shiftTone(+2, -2, 0) : shiftTone(-22, +10, +8);
   const right = isLeftLit ? shiftTone(-22, +10, +8) : shiftTone(+2, -2, 0);
 
-  return { top, left, right, shadow };
+  return { top, left, right, edge, shadow };
 }
 
-export function adjustPixelBrightness(rgba: RGBA, factor: number): RGBA {
+/**
+ * Scales tonal shift intensity with stepSize (1..4):
+ * reliably lightens (even bright colors) and darkens (all the way down to deep shadow)
+ * while keeping neutral grays/whites/blacks free of unintended hue tints.
+ */
+export function adjustPixelBrightness(rgba: RGBA, direction: 1 | -1, stepSize = 1): RGBA {
   if (rgba.a === 0) return rgba;
-  const { h, s, v } = rgbToHsv(rgba.r, rgba.g, rgba.b);
-  const deltaV = factor > 0 ? factor * 14 : factor * 14;
-  const deltaH = factor > 0 ? -4 : 6;
-  const rgb = hsvToRgb(h + deltaH, s, Math.max(4, Math.min(100, v + deltaV)));
-  return { ...rgb, a: rgba.a };
+  const clampedStep = Math.max(1, Math.min(4, stepSize));
+  const mixRates = [0, 0.14, 0.25, 0.38, 0.52];
+  const t = mixRates[clampedStep];
+
+  const { s } = rgbToHsv(rgba.r, rgba.g, rgba.b);
+  const isNeutral = s < 4;
+
+  // Neutral grayscale: lighten toward white (255,255,255) or darken toward black (0,0,0)
+  if (isNeutral) {
+    const target = direction > 0 ? 255 : 0;
+    return {
+      r: clampByte(rgba.r + (target - rgba.r) * t),
+      g: clampByte(rgba.g + (target - rgba.g) * t),
+      b: clampByte(rgba.b + (target - rgba.b) * t),
+      a: rgba.a,
+    };
+  }
+
+  // Chromatic pixel-art tonal shift: warm highlight on lighten, cool deep shadow on darken
+  const target =
+    direction > 0 ? { r: 255, g: 252, b: 236 } : { r: 10, g: 12, b: 24 };
+  let nr = clampByte(rgba.r + (target.r - rgba.r) * t);
+  let ng = clampByte(rgba.g + (target.g - rgba.g) * t);
+  let nb = clampByte(rgba.b + (target.b - rgba.b) * t);
+
+  // Guarantee at least 1 byte change unless already at extreme
+  if (nr === rgba.r && ng === rgba.g && nb === rgba.b) {
+    const step = direction * Math.max(1, clampedStep * 2);
+    nr = clampByte(rgba.r + step);
+    ng = clampByte(rgba.g + step);
+    nb = clampByte(rgba.b + step);
+  }
+
+  return { r: nr, g: ng, b: nb, a: rgba.a };
 }
 
 export function getShadowOffset(lightDir: LightDirection): { dx: number; dy: number } {
