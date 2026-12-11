@@ -12,7 +12,9 @@ import {
   blendPixelOver,
   cloneBuffer,
   compositeLayers,
+  computeTightBounds,
   getPixel,
+  magicSelectPixels,
   setPixel,
 } from '../core/pixelBuffer';
 import {
@@ -28,6 +30,7 @@ import {
   Point,
   RGBA,
   SelectionState,
+  SelectToolMode,
   ShapeKind,
   ShapeOverlayState,
   ToolId,
@@ -57,6 +60,8 @@ interface CanvasStageProps {
   symmetryColumn: number | null;
   selection: SelectionState | null;
   selectionMode: 'bounds' | 'pixels';
+  selectToolMode: SelectToolMode;
+  magicSelectContiguous: boolean;
   shadowPreviewStamps: { x: number; y: number; color: RGBA }[] | null;
   shapeOverlay: ShapeOverlayState | null;
   shapeInputMode: boolean;
@@ -72,6 +77,7 @@ interface CanvasStageProps {
   onCursorMove?: (x: number, y: number) => void;
   onCommitStroke: (nextData: Uint8ClampedArray) => void;
   onPickColor: (hex: string) => void;
+  onNotify?: (msg: string) => void;
   onChangeSelection: (sel: SelectionState | null) => void;
   onEnsureSelectionPixelsFloating: () => SelectionState | null;
   onCommitFloatingIfNeeded: () => void;
@@ -101,6 +107,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   symmetryColumn,
   selection,
   selectionMode,
+  selectToolMode,
+  magicSelectContiguous,
   shadowPreviewStamps,
   shapeOverlay,
   shapeInputMode,
@@ -116,6 +124,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onCursorMove,
   onCommitStroke,
   onPickColor,
+  onNotify,
   onChangeSelection,
   onEnsureSelectionPixelsFloating,
   onCommitFloatingIfNeeded,
@@ -161,6 +170,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     | 'shade'
     | 'shade-fill-pending'
     | 'select-new'
+    | 'select-autofit-new'
+    | 'select-magic-pending'
     | 'select-move'
     | 'select-resize'
     | 'shape-move'
@@ -177,6 +188,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const pendingTapPoint = useRef<Point | null>(null);
   const workingBuffer = useRef<Uint8ClampedArray | null>(null);
   const selectAnchor = useRef<Point | null>(null);
+  const selectDownClient = useRef<{ x: number; y: number } | null>(null);
+  const autofitDragBox = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
   const resizeCorner = useRef<'tl' | 'tr' | 'bl' | 'br' | null>(null);
   const shapeResizeAnchor = useRef<{
     corner: 'tl' | 'tr' | 'bl' | 'br';
@@ -649,6 +662,33 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       ctx.setLineDash([]);
     }
 
+    // Auto-Fit / Magic Drag Box Preview
+    if (autofitDragBox.current) {
+      const box = autofitDragBox.current;
+      const bx = offsetX + box.x * scale;
+      const by = offsetY + box.y * scale;
+      const bw = box.width * scale;
+      const bh = box.height * scale;
+
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.1)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#0d0e11';
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.setLineDash([4, 4]);
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.setLineDash([]);
+
+      ctx.font = '600 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(13, 14, 17, 0.85)';
+      ctx.fillRect(bx + bw / 2 - 22, by + bh + 4, 44, 16);
+      ctx.fillStyle = '#38bdf8';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${box.width}×${box.height}`, bx + bw / 2, by + bh + 12);
+    }
+
     // Active Selection Marching Ants + Corner Handles
     if (selection) {
       const sx = offsetX + selection.x * scale;
@@ -656,21 +696,90 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const sw = selection.width * scale;
       const sh = selection.height * scale;
 
-      ctx.fillStyle =
-        selectionMode === 'bounds'
-          ? 'rgba(56, 189, 248, 0.12)'
-          : 'rgba(163, 230, 53, 0.1)';
-      ctx.fillRect(sx, sy, sw, sh);
+      if (selection.mask) {
+        const mask = selection.mask;
+        const mw = selection.width;
+        const mh = selection.height;
+        ctx.fillStyle =
+          selectionMode === 'bounds'
+            ? 'rgba(56, 189, 248, 0.2)'
+            : 'rgba(163, 230, 53, 0.2)';
+        for (let row = 0; row < mh; row++) {
+          for (let col = 0; col < mw; col++) {
+            if (mask[row * mw + col] === 1) {
+              ctx.fillRect(
+                offsetX + (selection.x + col) * scale,
+                offsetY + (selection.y + row) * scale,
+                scale,
+                scale
+              );
+            }
+          }
+        }
 
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = '#0d0e11';
-      ctx.strokeRect(sx, sy, sw, sh);
+        // Crisp outer contour marching ants for masked pixels
+        const buildMaskContours = () => {
+          ctx.beginPath();
+          for (let row = 0; row < mh; row++) {
+            for (let col = 0; col < mw; col++) {
+              if (mask[row * mw + col] === 0) continue;
+              const px = offsetX + (selection.x + col) * scale;
+              const py = offsetY + (selection.y + row) * scale;
+              if (row === 0 || mask[(row - 1) * mw + col] === 0) {
+                ctx.moveTo(px, py);
+                ctx.lineTo(px + scale, py);
+              }
+              if (row === mh - 1 || mask[(row + 1) * mw + col] === 0) {
+                ctx.moveTo(px, py + scale);
+                ctx.lineTo(px + scale, py + scale);
+              }
+              if (col === 0 || mask[row * mw + (col - 1)] === 0) {
+                ctx.moveTo(px, py);
+                ctx.lineTo(px, py + scale);
+              }
+              if (col === mw - 1 || mask[row * mw + (col + 1)] === 0) {
+                ctx.moveTo(px + scale, py);
+                ctx.lineTo(px + scale, py + scale);
+              }
+            }
+          }
+        };
 
-      ctx.strokeStyle = selectionMode === 'bounds' ? '#38bdf8' : '#a3e635';
-      ctx.setLineDash([5, 5]);
-      ctx.lineDashOffset = -marchOffset.current;
-      ctx.strokeRect(sx, sy, sw, sh);
-      ctx.setLineDash([]);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#0d0e11';
+        buildMaskContours();
+        ctx.stroke();
+
+        ctx.strokeStyle = selectionMode === 'bounds' ? '#38bdf8' : '#a3e635';
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = -marchOffset.current;
+        buildMaskContours();
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle =
+          selectionMode === 'bounds'
+            ? 'rgba(56, 189, 248, 0.35)'
+            : 'rgba(163, 230, 53, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx, sy, sw, sh);
+      } else {
+        ctx.fillStyle =
+          selectionMode === 'bounds'
+            ? 'rgba(56, 189, 248, 0.12)'
+            : 'rgba(163, 230, 53, 0.1)';
+        ctx.fillRect(sx, sy, sw, sh);
+
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#0d0e11';
+        ctx.strokeRect(sx, sy, sw, sh);
+
+        ctx.strokeStyle = selectionMode === 'bounds' ? '#38bdf8' : '#a3e635';
+        ctx.setLineDash([5, 5]);
+        ctx.lineDashOffset = -marchOffset.current;
+        ctx.strokeRect(sx, sy, sw, sh);
+        ctx.setLineDash([]);
+      }
 
       if (selectionMode === 'bounds' && !selection.mask) {
         const corners = [
@@ -1043,6 +1152,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (activeTool === 'select') {
+      if (selectToolMode === 'autofit') {
+        strokeMode.current = 'select-autofit-new';
+        selectAnchor.current = pt;
+        autofitDragBox.current = { x: pt.x, y: pt.y, width: 1, height: 1 };
+        onChangeSelection(null);
+        setRedrawTick((v) => v + 1);
+        return;
+      }
+      if (selectToolMode === 'magic') {
+        strokeMode.current = 'select-magic-pending';
+        pendingTapPoint.current = pt;
+        selectAnchor.current = pt;
+        selectDownClient.current = { x: e.clientX, y: e.clientY };
+        autofitDragBox.current = null;
+        return;
+      }
       strokeMode.current = 'select-new';
       selectAnchor.current = pt;
       onChangeSelection({ x: pt.x, y: pt.y, width: 1, height: 1 });
@@ -1390,6 +1515,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    if (strokeMode.current === 'select-autofit-new' && selectAnchor.current) {
+      const x = Math.min(selectAnchor.current.x, pt.x);
+      const y = Math.min(selectAnchor.current.y, pt.y);
+      const w = Math.abs(pt.x - selectAnchor.current.x) + 1;
+      const h = Math.abs(pt.y - selectAnchor.current.y) + 1;
+      autofitDragBox.current = { x, y, width: w, height: h };
+      setRedrawTick((v) => v + 1);
+      return;
+    }
+
+    if (
+      strokeMode.current === 'select-magic-pending' &&
+      !magicSelectContiguous &&
+      selectAnchor.current &&
+      selectDownClient.current
+    ) {
+      const movedPx = Math.hypot(
+        e.clientX - selectDownClient.current.x,
+        e.clientY - selectDownClient.current.y
+      );
+      if (movedPx > 12) {
+        const x = Math.min(selectAnchor.current.x, pt.x);
+        const y = Math.min(selectAnchor.current.y, pt.y);
+        const w = Math.abs(pt.x - selectAnchor.current.x) + 1;
+        const h = Math.abs(pt.y - selectAnchor.current.y) + 1;
+        autofitDragBox.current = { x, y, width: w, height: h };
+        setRedrawTick((v) => v + 1);
+      }
+      return;
+    }
+
     if (strokeMode.current === 'select-resize' && selectAnchor.current && selection) {
       const x = Math.min(selectAnchor.current.x, pt.x);
       const y = Math.min(selectAnchor.current.y, pt.y);
@@ -1541,6 +1697,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (wasLocked) {
       workingBuffer.current = null;
       pendingTapPoint.current = null;
+      autofitDragBox.current = null;
+      selectDownClient.current = null;
       rawPoints.current = [];
       lassoPoints.current = [];
       return;
@@ -1582,6 +1740,59 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         if (changed) onCommitStroke(next);
       }
       pendingTapPoint.current = null;
+    } else if (mode === 'select-autofit-new') {
+      const box = autofitDragBox.current;
+      autofitDragBox.current = null;
+      const activeLayer = layers.find((l) => l.id === activeLayerId);
+      if (activeLayer && box) {
+        const tight = computeTightBounds(
+          activeLayer.data,
+          width,
+          height,
+          box.x,
+          box.y,
+          box.width,
+          box.height
+        );
+        if (tight) {
+          onChangeSelection(tight);
+        } else {
+          onChangeSelection(null);
+          onNotify?.('No pixels inside area');
+        }
+      }
+      setRedrawTick((v) => v + 1);
+    } else if (mode === 'select-magic-pending') {
+      const tapPt = pendingTapPoint.current;
+      const box = autofitDragBox.current;
+      pendingTapPoint.current = null;
+      autofitDragBox.current = null;
+      selectDownClient.current = null;
+      const activeLayer = layers.find((l) => l.id === activeLayerId);
+      if (activeLayer && tapPt) {
+        const res = magicSelectPixels(
+          activeLayer.data,
+          width,
+          height,
+          tapPt.x,
+          tapPt.y,
+          magicSelectContiguous,
+          !magicSelectContiguous && box ? box : undefined
+        );
+        if (res) {
+          onChangeSelection({
+            x: res.x,
+            y: res.y,
+            width: res.width,
+            height: res.height,
+            mask: res.mask,
+          });
+        } else {
+          onChangeSelection(null);
+          onNotify?.('Tap a colored pixel');
+        }
+      }
+      setRedrawTick((v) => v + 1);
     } else if (mode === 'pencil' || mode === 'eraser' || mode === 'shade') {
       if (workingBuffer.current) {
         onCommitStroke(workingBuffer.current);
@@ -1610,6 +1821,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     selectAnchor.current = null;
+    selectDownClient.current = null;
     resizeCorner.current = null;
     shapeResizeAnchor.current = null;
     shapeEndpointWhich.current = null;

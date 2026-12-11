@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  BoxSelect,
   Clipboard,
   Download,
   Eraser,
@@ -12,8 +13,10 @@ import {
   Pipette,
   Plus,
   Redo2,
+  Scan,
   Settings,
   Undo2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { HistoryManager } from '../core/history';
@@ -32,6 +35,7 @@ import {
   computeProjectedShadowStamps,
   createBuffer,
   cropBuffer,
+  extractBufferColors,
   flipHorizontal,
   flipVertical,
   getPixel,
@@ -39,6 +43,7 @@ import {
   rotate90CCW,
   rotate90CW,
   setPixel,
+  swapBufferColors,
 } from '../core/pixelBuffer';
 import {
   computeOverlayShapePixels,
@@ -62,6 +67,7 @@ import {
   LightDirection,
   Project,
   SelectionState,
+  SelectToolMode,
   ShapeCategory,
   ShapeKind,
   ShapeOverlayState,
@@ -73,6 +79,7 @@ import {
 import { getToolDef, TOOL_REGISTRY } from '../tools/toolRegistry';
 import { CanvasStage } from './CanvasStage';
 import { ColorPickerModal } from './ColorPickerModal';
+import { ColorSwapModal } from './ColorSwapModal';
 import { ExportModal } from './ExportModal';
 import { ShapeIcon, ToolIcon } from './Icons';
 import { LayersDrawer } from './LayersDrawer';
@@ -151,6 +158,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   );
 
   const [colorModalTab, setColorModalTab] = useState<'picker' | 'bulk' | null>(null);
+  const [showColorSwapModal, setShowColorSwapModal] = useState(false);
   const [showSpriteModal, setShowSpriteModal] = useState(false);
   const [showLayersModal, setShowLayersModal] = useState(false);
   const [exportModalState, setExportModalState] = useState<{
@@ -775,6 +783,87 @@ export const EditorView: React.FC<EditorViewProps> = ({
     showToast('Applied cast shadow');
   };
 
+  const colorSwapSourceColors = useMemo(() => {
+    if (!showColorSwapModal || !selection) return [];
+    const buf = getSelectionBuffer();
+    if (!buf) return [];
+    return extractBufferColors(buf.data, buf.width, buf.height, buf.mask);
+  }, [getSelectionBuffer, selection, showColorSwapModal]);
+
+  const handleOpenColorSwap = () => {
+    const buf = getSelectionBuffer();
+    if (!buf) return;
+    const colors = extractBufferColors(buf.data, buf.width, buf.height, buf.mask);
+    if (colors.length === 0) {
+      showToast('No colored pixels in selection');
+      return;
+    }
+    setShowColorSwapModal(true);
+  };
+
+  const handleApplyColorSwap = (colorMap: Record<string, string>) => {
+    if (!selection) {
+      setShowColorSwapModal(false);
+      return;
+    }
+    const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
+    if (!activeLayer) {
+      setShowColorSwapModal(false);
+      return;
+    }
+
+    if (selection.floating) {
+      const fl = selection.floating;
+      const swapped = swapBufferColors(fl.data, fl.width, fl.height, colorMap, fl.mask);
+      const nextLayerData = cloneBuffer(activeLayer.data);
+      blitBuffer(
+        nextLayerData,
+        proj.width,
+        proj.height,
+        swapped.next,
+        fl.width,
+        fl.height,
+        fl.x,
+        fl.y,
+        fl.mask
+      );
+      handleCommitStroke(nextLayerData);
+      setSelection({
+        x: fl.x,
+        y: fl.y,
+        width: fl.width,
+        height: fl.height,
+        mask: fl.mask,
+      });
+      setShowColorSwapModal(false);
+      showToast(
+        swapped.replacedCount > 0
+          ? `Swapped ${swapped.replacedCount} px`
+          : 'No matching pixels changed'
+      );
+      return;
+    }
+
+    const swapped = swapBufferColors(
+      activeLayer.data,
+      proj.width,
+      proj.height,
+      colorMap,
+      selection.mask,
+      {
+        x: selection.x,
+        y: selection.y,
+        width: selection.width,
+        height: selection.height,
+      }
+    );
+    if (swapped.replacedCount > 0) {
+      handleCommitStroke(swapped.next);
+      showToast(`Swapped ${swapped.replacedCount} px`);
+    }
+    setShowColorSwapModal(false);
+  };
+
   const handleSaveSelectionToFile = () => {
     const buf = getSelectionBuffer();
     if (!buf) return;
@@ -1169,6 +1258,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
           symmetryColumn={settings.symmetryColumn}
           selection={selection}
           selectionMode={selectionMode}
+          selectToolMode={settings.selectToolMode}
+          magicSelectContiguous={settings.magicSelectContiguous}
           shadowPreviewStamps={shadowPreviewStamps}
           shapeOverlay={activeTool === 'shape' && !settings.pushCursorMode ? shapeOverlay : null}
           shapeInputMode={shapeInputMode}
@@ -1187,6 +1278,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           onCursorMove={(x, y) => setCursorCoords({ x, y })}
           onCommitStroke={handleCommitStroke}
           onPickColor={handlePickColor}
+          onNotify={showToast}
           onChangeSelection={setSelection}
           onEnsureSelectionPixelsFloating={ensureFloatingState}
           onCommitFloatingIfNeeded={commitFloatingIfNeeded}
@@ -1244,7 +1336,31 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
-            onClick={onOpenSettings}
+            onClick={async () => {
+              if (saveTimeoutRef.current) {
+                window.clearTimeout(saveTimeoutRef.current);
+                saveTimeoutRef.current = null;
+              }
+              if (sessionTimeoutRef.current) {
+                window.clearTimeout(sessionTimeoutRef.current);
+                sessionTimeoutRef.current = null;
+              }
+              const stacks = historyRef.current.exportStacks();
+              await Promise.all([
+                saveProject(proj),
+                saveEditorSession({
+                  id: 'active_session',
+                  activeProjectId: proj.id,
+                  activeLayerId: proj.activeLayerId,
+                  activeTool,
+                  viewport: viewportRef.current,
+                  undoStack: stacks.undoStack,
+                  redoStack: stacks.redoStack,
+                  updatedAt: Date.now(),
+                }),
+              ]);
+              onOpenSettings();
+            }}
             className="pointer-events-auto w-10 h-10 rounded-full bg-[#12141a]/90 backdrop-blur-md border border-white/15 text-[#f2f4f7] shadow-lg flex items-center justify-center active:scale-95 transition"
             aria-label="Settings"
             title="Settings"
@@ -1278,6 +1394,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onClearClipboard={() => setClipboard(null)}
             onErase={handleSelectionErase}
             onOutline={handleSelectionOutline}
+            onOpenColorSwap={handleOpenColorSwap}
             onShadowPreviewChange={setShadowPreviewCfg}
             onApplyShadow={handleApplySelectionShadow}
             onSaveToFile={handleSaveSelectionToFile}
@@ -1285,6 +1402,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onCommitAndClose={commitFloatingIfNeeded}
             onCancelSelection={() => {
               setShadowPreviewCfg(null);
+              setShowColorSwapModal(false);
               setSelection(null);
             }}
           />
@@ -2149,6 +2267,73 @@ export const EditorView: React.FC<EditorViewProps> = ({
               </div>
             </div>
           </div>
+        ) : activeTool === 'select' && !settings.pushCursorMode ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 px-2 py-1.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10">
+                {(
+                  [
+                    { id: 'box' as SelectToolMode, label: 'Box', Icon: BoxSelect },
+                    { id: 'magic' as SelectToolMode, label: 'Magic', Icon: Wand2 },
+                    { id: 'autofit' as SelectToolMode, label: 'Auto-Fit', Icon: Scan },
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, selectToolMode: mode.id })
+                    }
+                    className={`h-8 px-2.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition ${
+                      settings.selectToolMode === mode.id
+                        ? 'bg-[#a3e635] text-[#0d0e11]'
+                        : 'text-[#cbd5e1] hover:text-white'
+                    }`}
+                  >
+                    <mode.Icon className="w-3.5 h-3.5" />
+                    <span>{mode.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {settings.selectToolMode === 'magic' ? (
+                <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, magicSelectContiguous: true })
+                    }
+                    className={`h-7 px-2 rounded-md text-[11px] font-semibold transition ${
+                      settings.magicSelectContiguous
+                        ? 'bg-[#38bdf8] text-[#0d0e11]'
+                        : 'text-[#98a0ad] hover:text-white'
+                    }`}
+                    title="Select connected matching-color pixels"
+                  >
+                    Connected
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, magicSelectContiguous: false })
+                    }
+                    className={`h-7 px-2 rounded-md text-[11px] font-semibold transition ${
+                      !settings.magicSelectContiguous
+                        ? 'bg-[#38bdf8] text-[#0d0e11]'
+                        : 'text-[#98a0ad] hover:text-white'
+                    }`}
+                    title="Match color across layer or dragged area"
+                  >
+                    Match Color
+                  </button>
+                </div>
+              ) : settings.selectToolMode === 'autofit' ? (
+                <span className="text-[11px] text-[#98a0ad] px-1">
+                  Drag around artwork to snap tight
+                </span>
+              ) : null}
+            </div>
+          </div>
         ) : (activeTool === 'pencil' || activeTool === 'eraser') && !settings.pushCursorMode ? (
           <div className="mx-auto w-full max-w-2xl px-2 pb-1">
             <div className="rounded-2xl bg-[#15171c] border border-white/15 px-2 py-1.5 flex items-center justify-between gap-1.5">
@@ -2519,6 +2704,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
           }
           onApplyGroundShadow={handleApplyGroundShadow}
           onClose={() => setShowLayersModal(false)}
+        />
+      )}
+
+      {showColorSwapModal && selection && (
+        <ColorSwapModal
+          sourceColors={colorSwapSourceColors}
+          palette={proj.palette}
+          onApplySwap={handleApplyColorSwap}
+          onClose={() => setShowColorSwapModal(false)}
         />
       )}
 

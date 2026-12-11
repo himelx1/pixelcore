@@ -1,4 +1,4 @@
-import { getShadowOffset } from './isometric';
+import { getShadowOffset, hexToRgba, rgbaToHex } from './isometric';
 import { LightDirection, RGBA } from './types';
 
 export function createBuffer(width: number, height: number): Uint8ClampedArray {
@@ -502,4 +502,339 @@ export function exportScaledPngBlob(
     dCtx.drawImage(srcCanvas, 0, 0, dstCanvas.width, dstCanvas.height);
     dstCanvas.toBlob((blob) => resolve(blob), 'image/png');
   });
+}
+
+export function computeResizeOffset(
+  oldW: number,
+  oldH: number,
+  newW: number,
+  newH: number,
+  anchorX: 0 | 1 | 2,
+  anchorY: 0 | 1 | 2
+): { dx: number; dy: number } {
+  const dx =
+    anchorX === 0 ? 0 : anchorX === 1 ? Math.floor((newW - oldW) / 2) : newW - oldW;
+  const dy =
+    anchorY === 0 ? 0 : anchorY === 1 ? Math.floor((newH - oldH) / 2) : newH - oldH;
+  return { dx, dy };
+}
+
+export function resizeLayerBuffer(
+  src: Uint8ClampedArray,
+  oldW: number,
+  oldH: number,
+  newW: number,
+  newH: number,
+  dx: number,
+  dy: number
+): Uint8ClampedArray {
+  const out = createBuffer(newW, newH);
+  for (let sy = 0; sy < oldH; sy++) {
+    const ty = sy + dy;
+    if (ty < 0 || ty >= newH) continue;
+    for (let sx = 0; sx < oldW; sx++) {
+      const tx = sx + dx;
+      if (tx < 0 || tx >= newW) continue;
+      const sIdx = (sy * oldW + sx) * 4;
+      const dIdx = (ty * newW + tx) * 4;
+      out[dIdx] = src[sIdx];
+      out[dIdx + 1] = src[sIdx + 1];
+      out[dIdx + 2] = src[sIdx + 2];
+      out[dIdx + 3] = src[sIdx + 3];
+    }
+  }
+  return out;
+}
+
+export function analyzeResizeClip(
+  layers: { data: Uint8ClampedArray }[],
+  oldW: number,
+  oldH: number,
+  newW: number,
+  newH: number,
+  dx: number,
+  dy: number
+): { clippedPixels: number } {
+  let clippedPixels = 0;
+  for (const layer of layers) {
+    const buf = layer.data;
+    for (let sy = 0; sy < oldH; sy++) {
+      const ty = sy + dy;
+      const outY = ty < 0 || ty >= newH;
+      for (let sx = 0; sx < oldW; sx++) {
+        const tx = sx + dx;
+        if (outY || tx < 0 || tx >= newW) {
+          if (buf[(sy * oldW + sx) * 4 + 3] > 0) {
+            clippedPixels++;
+          }
+        }
+      }
+    }
+  }
+  return { clippedPixels };
+}
+
+export function computeTightBounds(
+  buf: Uint8ClampedArray,
+  bufW: number,
+  bufH: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number
+): { x: number; y: number; width: number; height: number } | null {
+  const x0 = Math.max(0, rx);
+  const y0 = Math.max(0, ry);
+  const x1 = Math.min(bufW - 1, rx + rw - 1);
+  const y1 = Math.min(bufH - 1, ry + rh - 1);
+  if (x1 < x0 || y1 < y0) return null;
+
+  let minX = bufW;
+  let minY = bufH;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      if (buf[(y * bufW + x) * 4 + 3] > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX + 1,
+    height: maxY - minY + 1,
+  };
+}
+
+export function magicSelectPixels(
+  buf: Uint8ClampedArray,
+  bufW: number,
+  bufH: number,
+  startX: number,
+  startY: number,
+  contiguous: boolean,
+  bounds?: { x: number; y: number; width: number; height: number }
+): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  mask: Uint8Array;
+  pixelCount: number;
+} | null {
+  if (startX < 0 || startY < 0 || startX >= bufW || startY >= bufH) return null;
+
+  const bx0 = bounds ? Math.max(0, bounds.x) : 0;
+  const by0 = bounds ? Math.max(0, bounds.y) : 0;
+  const bx1 = bounds ? Math.min(bufW - 1, bounds.x + bounds.width - 1) : bufW - 1;
+  const by1 = bounds ? Math.min(bufH - 1, bounds.y + bounds.height - 1) : bufH - 1;
+
+  let seedX = Math.max(bx0, Math.min(bx1, startX));
+  let seedY = Math.max(by0, Math.min(by1, startY));
+  let target = getPixel(buf, bufW, bufH, seedX, seedY);
+
+  if (target.a === 0 && bounds) {
+    let foundOpaque = false;
+    for (let y = by0; y <= by1 && !foundOpaque; y++) {
+      for (let x = bx0; x <= bx1; x++) {
+        const px = getPixel(buf, bufW, bufH, x, y);
+        if (px.a > 0) {
+          seedX = x;
+          seedY = y;
+          target = px;
+          foundOpaque = true;
+          break;
+        }
+      }
+    }
+    if (!foundOpaque) return null;
+  }
+
+  if (target.a === 0 && !contiguous) {
+    return null;
+  }
+
+  const matchedX: number[] = [];
+  const matchedY: number[] = [];
+  let minX = bufW;
+  let minY = bufH;
+  let maxX = -1;
+  let maxY = -1;
+
+  const matches = (x: number, y: number): boolean => {
+    const idx = (y * bufW + x) * 4;
+    return (
+      buf[idx] === target.r &&
+      buf[idx + 1] === target.g &&
+      buf[idx + 2] === target.b &&
+      buf[idx + 3] === target.a
+    );
+  };
+
+  if (contiguous) {
+    const visited = new Uint8Array(bufW * bufH);
+    const stack: number[] = [seedX, seedY];
+    visited[seedY * bufW + seedX] = 1;
+
+    while (stack.length > 0) {
+      const y = stack.pop()!;
+      const x = stack.pop()!;
+      matchedX.push(x);
+      matchedY.push(y);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      if (x > bx0 && !visited[y * bufW + (x - 1)] && matches(x - 1, y)) {
+        visited[y * bufW + (x - 1)] = 1;
+        stack.push(x - 1, y);
+      }
+      if (x < bx1 && !visited[y * bufW + (x + 1)] && matches(x + 1, y)) {
+        visited[y * bufW + (x + 1)] = 1;
+        stack.push(x + 1, y);
+      }
+      if (y > by0 && !visited[(y - 1) * bufW + x] && matches(x, y - 1)) {
+        visited[(y - 1) * bufW + x] = 1;
+        stack.push(x, y - 1);
+      }
+      if (y < by1 && !visited[(y + 1) * bufW + x] && matches(x, y + 1)) {
+        visited[(y + 1) * bufW + x] = 1;
+        stack.push(x, y + 1);
+      }
+    }
+
+    if (target.a === 0 && matchedX.length >= bufW * bufH) {
+      return null;
+    }
+  } else {
+    for (let y = by0; y <= by1; y++) {
+      for (let x = bx0; x <= bx1; x++) {
+        if (matches(x, y)) {
+          matchedX.push(x);
+          matchedY.push(y);
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (matchedX.length === 0 || maxX < minX || maxY < minY) return null;
+
+  const selW = maxX - minX + 1;
+  const selH = maxY - minY + 1;
+  const mask = new Uint8Array(selW * selH);
+  for (let i = 0; i < matchedX.length; i++) {
+    mask[(matchedY[i] - minY) * selW + (matchedX[i] - minX)] = 1;
+  }
+
+  return {
+    x: minX,
+    y: minY,
+    width: selW,
+    height: selH,
+    mask,
+    pixelCount: matchedX.length,
+  };
+}
+
+export function extractBufferColors(
+  buf: Uint8ClampedArray,
+  w: number,
+  h: number,
+  mask?: Uint8Array
+): { hex: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (let row = 0; row < h; row++) {
+    for (let col = 0; col < w; col++) {
+      if (mask && mask[row * w + col] === 0) continue;
+      const idx = (row * w + col) * 4;
+      const a = buf[idx + 3];
+      if (a === 0) continue;
+      const hex = rgbaToHex({
+        r: buf[idx],
+        g: buf[idx + 1],
+        b: buf[idx + 2],
+        a,
+      });
+      counts.set(hex, (counts.get(hex) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([hex, count]) => ({ hex, count }))
+    .sort((a, b) => b.count - a.count);
+}
+
+export function swapBufferColors(
+  buf: Uint8ClampedArray,
+  w: number,
+  h: number,
+  colorMap: Record<string, string>,
+  mask?: Uint8Array,
+  region?: { x: number; y: number; width: number; height: number }
+): { next: Uint8ClampedArray; replacedCount: number } {
+  const next = cloneBuffer(buf);
+  const rgbaMap = new Map<string, RGBA>();
+  for (const [srcHex, dstHex] of Object.entries(colorMap)) {
+    if (!dstHex || srcHex.toUpperCase() === dstHex.toUpperCase()) continue;
+    const s = hexToRgba(srcHex);
+    const d = hexToRgba(dstHex);
+    rgbaMap.set(`${s.r},${s.g},${s.b},${s.a}`, d);
+  }
+  if (rgbaMap.size === 0) return { next, replacedCount: 0 };
+
+  let replacedCount = 0;
+  if (region) {
+    for (let row = 0; row < region.height; row++) {
+      for (let col = 0; col < region.width; col++) {
+        if (mask && mask[row * region.width + col] === 0) continue;
+        const tx = region.x + col;
+        const ty = region.y + row;
+        if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+        const idx = (ty * w + tx) * 4;
+        if (next[idx + 3] === 0) continue;
+        const repl = rgbaMap.get(
+          `${next[idx]},${next[idx + 1]},${next[idx + 2]},${next[idx + 3]}`
+        );
+        if (repl) {
+          next[idx] = repl.r;
+          next[idx + 1] = repl.g;
+          next[idx + 2] = repl.b;
+          next[idx + 3] = repl.a;
+          replacedCount++;
+        }
+      }
+    }
+  } else {
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w; col++) {
+        if (mask && mask[row * w + col] === 0) continue;
+        const idx = (row * w + col) * 4;
+        if (next[idx + 3] === 0) continue;
+        const repl = rgbaMap.get(
+          `${next[idx]},${next[idx + 1]},${next[idx + 2]},${next[idx + 3]}`
+        );
+        if (repl) {
+          next[idx] = repl.r;
+          next[idx + 1] = repl.g;
+          next[idx + 2] = repl.b;
+          next[idx + 3] = repl.a;
+          replacedCount++;
+        }
+      }
+    }
+  }
+
+  return { next, replacedCount };
 }

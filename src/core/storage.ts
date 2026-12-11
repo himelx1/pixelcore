@@ -36,6 +36,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pushCursorMode: false,
   pixelPerfect: true,
   brushSize: 1,
+  selectToolMode: 'box',
+  magicSelectContiguous: true,
   shapeCategory: '2d',
   shapeKind: 'box',
   shapeFilled: true,
@@ -364,6 +366,24 @@ export async function clearEditorSession(): Promise<void> {
       tx.objectStore(STORE_SESSION).delete('active_session');
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function clearEditorSessionHistory(activeProjectId: string, activeLayerId: string): Promise<void> {
+  try {
+    const existing = await loadEditorSession();
+    await saveEditorSession({
+      id: 'active_session',
+      activeProjectId,
+      activeLayerId,
+      activeTool: existing?.activeTool ?? 'pencil',
+      viewport: null,
+      undoStack: [],
+      redoStack: [],
+      updatedAt: Date.now(),
     });
   } catch {
     // ignore

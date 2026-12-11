@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
   clearEditorSession,
+  clearEditorSessionHistory,
   getActiveProjectIdSync,
   getProject,
   loadEditorSession,
   loadSettings,
   loadSettingsSync,
+  saveProject,
   saveSettings,
 } from './core/storage';
 import { AppSettings, EditorSessionState, Project } from './core/types';
@@ -65,13 +67,31 @@ export default function App() {
     setScreen('editor');
   };
 
-  const handleOpenSettings = (from: 'home' | 'editor') => {
+  const handleOpenSettings = async (from: 'home' | 'editor') => {
     setReturnScreen(from);
+    if (from === 'editor') {
+      const latestSession = await loadEditorSession();
+      setRestoredSession(latestSession);
+    }
     setScreen('settings');
+  };
+
+  const handleUpdateActiveProject = async (
+    updated: Project,
+    opts?: { clearHistory?: boolean }
+  ): Promise<Project> => {
+    const saved = await saveProject(updated);
+    setActiveProject(saved);
+    if (opts?.clearHistory) {
+      setRestoredSession(null);
+      await clearEditorSessionHistory(saved.id, saved.activeLayerId);
+    }
+    return saved;
   };
 
   const handleOpenHomeWork = async () => {
     await clearEditorSession();
+    setRestoredSession(null);
     setScreen('home');
   };
 
@@ -108,6 +128,7 @@ export default function App() {
           settings={settings}
           activeProject={activeProject}
           onUpdateSettings={handleUpdateSettings}
+          onUpdateActiveProject={handleUpdateActiveProject}
           onOpenProject={handleOpenProject}
           onOpenHomeWork={handleOpenHomeWork}
           onBack={() => setScreen(returnScreen)}

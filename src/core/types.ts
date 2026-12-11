@@ -138,6 +138,8 @@ export interface SpriteItem {
   createdAt: number;
 }
 
+export type SelectToolMode = 'box' | 'magic' | 'autofit';
+
 export interface AppSettings {
   toolOrder: ToolId[];
   defaultIsoGrid: boolean;
@@ -145,6 +147,8 @@ export interface AppSettings {
   pushCursorMode: boolean;
   pixelPerfect: boolean;
   brushSize: number;
+  selectToolMode: SelectToolMode;
+  magicSelectContiguous: boolean;
   shapeCategory: ShapeCategory;
   shapeKind: ShapeKind;
   shapeFilled: boolean;

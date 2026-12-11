@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   ArrowUp,
   BookmarkPlus,
@@ -49,6 +50,7 @@ interface SelectionActionBarProps {
   onClearClipboard: () => void;
   onErase: () => void;
   onOutline: (thickness: 1 | 2, colorHex: string) => void;
+  onOpenColorSwap: () => void;
   onShadowPreviewChange: (cfg: SelectionShadowConfig | null) => void;
   onApplyShadow: (cfg: SelectionShadowConfig) => void;
   onSaveToFile: () => void;
@@ -84,6 +86,7 @@ export const SelectionActionBar: React.FC<SelectionActionBarProps> = ({
   onClearClipboard,
   onErase,
   onOutline,
+  onOpenColorSwap,
   onShadowPreviewChange,
   onApplyShadow,
   onSaveToFile,
@@ -347,6 +350,19 @@ export const SelectionActionBar: React.FC<SelectionActionBarProps> = ({
           >
             <SquareDashedBottom className="w-3.5 h-3.5" />
             <span>Outline</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSubPanel('none');
+              onOpenColorSwap();
+            }}
+            className="h-9 px-2.5 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-medium text-[#f2f4f7] flex items-center gap-1 shrink-0 hover:border-[#a3e635]/60"
+            title="Color Swap Inside Selection"
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5 text-[#38bdf8]" />
+            <span>Color Swap</span>
           </button>
 
           <button

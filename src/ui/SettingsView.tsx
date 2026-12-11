@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
+  Check,
   FolderOpen,
   Grid,
   Hand,
   Layers,
+  Maximize2,
   Plus,
   RotateCcw,
   SlidersHorizontal,
@@ -23,7 +26,12 @@ import {
   getAllUserSprites,
   saveProject,
 } from '../core/storage';
-import { compositeLayers } from '../core/pixelBuffer';
+import {
+  analyzeResizeClip,
+  compositeLayers,
+  computeResizeOffset,
+  resizeLayerBuffer,
+} from '../core/pixelBuffer';
 import { AppSettings, Project, SpriteItem, ToolId } from '../core/types';
 import { getToolDef } from '../tools/toolRegistry';
 import { ToolIcon } from './Icons';
@@ -32,6 +40,7 @@ interface SettingsViewProps {
   settings: AppSettings;
   activeProject: Project | null;
   onUpdateSettings: (next: AppSettings) => void;
+  onUpdateActiveProject: (updated: Project, opts?: { clearHistory?: boolean }) => Promise<Project>;
   onOpenProject: (project: Project) => void;
   onOpenHomeWork: () => void;
   onBack: () => void;
@@ -60,6 +69,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   activeProject,
   onUpdateSettings,
+  onUpdateActiveProject,
   onOpenProject,
   onOpenHomeWork,
   onBack,
@@ -308,6 +318,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [activeCols, activeRows, activeTile, elevation, pan, tab, tileSpacing, zoom]);
 
   // --- PROJECT TAB STATE ---
+  const [activeNameInput, setActiveNameInput] = useState(activeProject?.name ?? '');
+  const [nameSavedTick, setNameSavedTick] = useState(false);
+  const [resizeWInput, setResizeWInput] = useState(
+    activeProject ? String(activeProject.width) : ''
+  );
+  const [resizeHInput, setResizeHInput] = useState(
+    activeProject ? String(activeProject.height) : ''
+  );
+  const [anchorX, setAnchorX] = useState<0 | 1 | 2>(0);
+  const [anchorY, setAnchorY] = useState<0 | 1 | 2>(0);
+  const [resizeError, setResizeError] = useState('');
+  const [resizeConfirm, setResizeConfirm] = useState<{
+    newW: number;
+    newH: number;
+    willShrink: boolean;
+    clippedPixels: number;
+    dx: number;
+    dy: number;
+  } | null>(null);
+  const [resizeStatus, setResizeStatus] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   const [projName, setProjName] = useState('');
   const [widthInput, setWidthInput] = useState('');
   const [heightInput, setHeightInput] = useState('');
@@ -316,10 +348,121 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savedProjects, setSavedProjects] = useState<Project[]>([]);
 
   useEffect(() => {
+    setActiveNameInput(activeProject?.name ?? '');
+    setResizeWInput(activeProject ? String(activeProject.width) : '');
+    setResizeHInput(activeProject ? String(activeProject.height) : '');
+    setResizeConfirm(null);
+    setResizeError('');
+  }, [activeProject?.id, activeProject?.width, activeProject?.height]);
+
+  useEffect(() => {
     if (tab === 'project') {
       getAllProjects().then(setSavedProjects);
     }
   }, [tab]);
+
+  const renameTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (renameTimerRef.current) window.clearTimeout(renameTimerRef.current);
+    };
+  }, []);
+
+  const persistActiveProjectName = async (rawName: string) => {
+    if (!activeProject) return;
+    const trimmed = rawName.trim();
+    const finalName = trimmed || `Scene ${activeProject.width}x${activeProject.height}`;
+    if (finalName === activeProject.name) return;
+    const saved = await onUpdateActiveProject({
+      ...activeProject,
+      name: finalName,
+    });
+    setSavedProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+    setNameSavedTick(true);
+    window.setTimeout(() => setNameSavedTick(false), 1600);
+  };
+
+  const handleActiveNameChange = (val: string) => {
+    setActiveNameInput(val);
+    if (!activeProject) return;
+    if (renameTimerRef.current) window.clearTimeout(renameTimerRef.current);
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    renameTimerRef.current = window.setTimeout(() => {
+      persistActiveProjectName(val);
+    }, 180);
+  };
+
+  const handlePrepareResize = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    const newW = parseInt(resizeWInput, 10);
+    const newH = parseInt(resizeHInput, 10);
+    if (!resizeWInput || !resizeHInput || Number.isNaN(newW) || Number.isNaN(newH)) {
+      setResizeError('Enter Width and Height (1–512).');
+      return;
+    }
+    if (newW < 1 || newW > 512 || newH < 1 || newH > 512) {
+      setResizeError('Size must be between 1 and 512.');
+      return;
+    }
+    if (newW === activeProject.width && newH === activeProject.height) {
+      setResizeError('Canvas is already this size.');
+      return;
+    }
+    setResizeError('');
+    setResizeStatus('');
+    const { dx, dy } = computeResizeOffset(
+      activeProject.width,
+      activeProject.height,
+      newW,
+      newH,
+      anchorX,
+      anchorY
+    );
+    const { clippedPixels } = analyzeResizeClip(
+      activeProject.layers,
+      activeProject.width,
+      activeProject.height,
+      newW,
+      newH,
+      dx,
+      dy
+    );
+    setResizeConfirm({
+      newW,
+      newH,
+      willShrink: newW < activeProject.width || newH < activeProject.height,
+      clippedPixels,
+      dx,
+      dy,
+    });
+  };
+
+  const handleConfirmResize = async () => {
+    if (!activeProject || !resizeConfirm) return;
+    const { newW, newH, dx, dy } = resizeConfirm;
+    const oldW = activeProject.width;
+    const oldH = activeProject.height;
+
+    const resizedLayers = activeProject.layers.map((layer) => ({
+      ...layer,
+      data: resizeLayerBuffer(layer.data, oldW, oldH, newW, newH, dx, dy),
+    }));
+
+    const nextProj: Project = {
+      ...activeProject,
+      name: activeNameInput.trim() || activeProject.name,
+      width: newW,
+      height: newH,
+      layers: resizedLayers,
+    };
+
+    const saved = await onUpdateActiveProject(nextProj, { clearHistory: true });
+    setSavedProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+    setResizeConfirm(null);
+    setResizeStatus(`Canvas resized to ${newW}×${newH} px`);
+  };
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -350,6 +493,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (activeProject?.id === id) {
       await clearEditorSession();
     }
+    setConfirmDeleteId(null);
     setSavedProjects((prev) => prev.filter((p) => p.id !== id));
   };
 
@@ -360,7 +504,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="max-w-3xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
           <button
             type="button"
-            onClick={onBack}
+            onClick={async () => {
+              if (renameTimerRef.current) {
+                window.clearTimeout(renameTimerRef.current);
+                renameTimerRef.current = null;
+              }
+              await persistActiveProjectName(activeNameInput);
+              onBack();
+            }}
             className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-[#cbd5e1] hover:text-white"
             aria-label="Back"
           >
@@ -649,6 +800,215 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {tab === 'project' && (
             <div className="flex flex-col gap-4">
+              {/* Active Project: Rename & Safe Canvas Resize */}
+              {activeProject && (
+                <section className="rounded-2xl bg-[#15171c] border border-white/10 p-4 flex flex-col gap-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-[#f2f4f7]">Current Project</h2>
+                    <span className="text-[11px] font-mono tabular-nums text-[#98a0ad]">
+                      {activeProject.width}×{activeProject.height} px · {activeProject.layers.length}{' '}
+                      {activeProject.layers.length === 1 ? 'layer' : 'layers'}
+                    </span>
+                  </div>
+
+                  {/* Rename Project */}
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="active-project-name" className="text-xs font-medium text-[#cbd5e1]">
+                        Project Name
+                      </label>
+                      {nameSavedTick && (
+                        <span className="text-[11px] font-medium text-[#a3e635] flex items-center gap-1">
+                          <Check className="w-3 h-3" />
+                          <span>Saved</span>
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      id="active-project-name"
+                      type="text"
+                      value={activeNameInput}
+                      onChange={(e) => handleActiveNameChange(e.target.value)}
+                      onBlur={() => persistActiveProjectName(activeNameInput)}
+                      placeholder={`Scene ${activeProject.width}x${activeProject.height}`}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0d0e11] border border-white/10 text-sm text-white placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
+                    />
+                  </div>
+
+                  {/* Resize Canvas Sheet */}
+                  <form
+                    onSubmit={handlePrepareResize}
+                    className="pt-3 border-t border-white/10 flex flex-col gap-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#f2f4f7]">Resize Canvas Sheet</span>
+                      <span className="text-[11px] text-[#98a0ad]">Preserves separate layers</span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] text-[#98a0ad]">Width (px)</span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={resizeWInput}
+                          onChange={(e) => {
+                            setResizeWInput(e.target.value.replace(/[^0-9]/g, ''));
+                            setResizeError('');
+                            setResizeConfirm(null);
+                            setResizeStatus('');
+                          }}
+                          placeholder="Width"
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#0d0e11] border border-white/10 text-sm text-white tabular-nums placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] text-[#98a0ad]">Height (px)</span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={resizeHInput}
+                          onChange={(e) => {
+                            setResizeHInput(e.target.value.replace(/[^0-9]/g, ''));
+                            setResizeError('');
+                            setResizeConfirm(null);
+                            setResizeStatus('');
+                          }}
+                          placeholder="Height"
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#0d0e11] border border-white/10 text-sm text-white tabular-nums placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Quick Resize Presets */}
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                      {PRESETS.map((p) => {
+                        const isSelected =
+                          resizeWInput === String(p.width) && resizeHInput === String(p.height);
+                        return (
+                          <button
+                            key={`resize-${p.label}`}
+                            type="button"
+                            onClick={() => {
+                              setResizeWInput(String(p.width));
+                              setResizeHInput(String(p.height));
+                              setResizeError('');
+                              setResizeConfirm(null);
+                              setResizeStatus('');
+                            }}
+                            className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium tabular-nums shrink-0 transition ${
+                              isSelected
+                                ? 'bg-[#a3e635]/15 border-[#a3e635] text-[#a3e635]'
+                                : 'bg-[#0d0e11] border-white/10 text-[#cbd5e1]'
+                            }`}
+                          >
+                            {p.width}×{p.height}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* 3x3 Anchor Alignment Grid */}
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0d0e11] border border-white/10 p-2.5">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-xs font-medium text-[#f2f4f7]">Artwork Anchor</span>
+                        <span className="text-[11px] text-[#98a0ad]">
+                          {['Top', 'Middle', 'Bottom'][anchorY]} · {['Left', 'Center', 'Right'][anchorX]}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1" role="group" aria-label="Anchor position">
+                        {([0, 1, 2] as const).map((ay) =>
+                          ([0, 1, 2] as const).map((ax) => {
+                            const selected = anchorX === ax && anchorY === ay;
+                            return (
+                              <button
+                                key={`${ax}-${ay}`}
+                                type="button"
+                                onClick={() => {
+                                  setAnchorX(ax);
+                                  setAnchorY(ay);
+                                  setResizeConfirm(null);
+                                }}
+                                className={`w-7 h-7 rounded-md border flex items-center justify-center transition ${
+                                  selected
+                                    ? 'bg-[#a3e635] border-[#a3e635] text-[#0d0e11]'
+                                    : 'bg-[#1c1f26] border-white/10 text-[#98a0ad] hover:border-white/25'
+                                }`}
+                                aria-label={`Anchor ${['Top', 'Middle', 'Bottom'][ay]} ${['Left', 'Center', 'Right'][ax]}`}
+                              >
+                                <span
+                                  className={`w-2 h-2 rounded-full ${
+                                    selected ? 'bg-[#0d0e11]' : 'bg-[#98a0ad]'
+                                  }`}
+                                />
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+
+                    {resizeError && <p className="text-xs text-rose-400">{resizeError}</p>}
+                    {resizeStatus && <p className="text-xs text-[#a3e635]">{resizeStatus}</p>}
+
+                    {!resizeConfirm ? (
+                      <button
+                        type="submit"
+                        className="w-full min-h-[42px] rounded-xl bg-[#1c1f26] border border-white/15 text-xs font-bold text-[#f2f4f7] hover:border-[#a3e635]/60 flex items-center justify-center gap-2"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5 text-[#a3e635]" />
+                        <span>Apply Canvas Size</span>
+                      </button>
+                    ) : (
+                      <div className="rounded-xl bg-amber-500/10 border border-amber-400/40 p-3 flex flex-col gap-2.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                          <div className="flex flex-col gap-1 text-xs">
+                            <span className="font-semibold text-amber-200">
+                              Confirm Canvas Resize ({activeProject.width}×{activeProject.height} →{' '}
+                              {resizeConfirm.newW}×{resizeConfirm.newH})
+                            </span>
+                            {(resizeConfirm.willShrink || resizeConfirm.clippedPixels > 0) && (
+                              <span className="text-rose-300">
+                                Reducing canvas size can permanently clip and lose artwork outside the
+                                new bounds
+                                {resizeConfirm.clippedPixels > 0
+                                  ? ` (${resizeConfirm.clippedPixels} non-transparent pixels will be lost).`
+                                  : '.'}
+                              </span>
+                            )}
+                            <span className="text-[#cbd5e1]">
+                              This change affects the canvas sheet directly and cannot be undone or
+                              redone via standard canvas Undo/Redo history.
+                            </span>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setResizeConfirm(null)}
+                            className="h-9 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-semibold text-[#cbd5e1]"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleConfirmResize}
+                            className={`h-9 rounded-lg text-xs font-bold ${
+                              resizeConfirm.willShrink || resizeConfirm.clippedPixels > 0
+                                ? 'bg-rose-500 text-white'
+                                : 'bg-[#a3e635] text-[#0d0e11]'
+                            }`}
+                          >
+                            Confirm Resize
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </form>
+                </section>
+              )}
+
               {/* Create New Project */}
               <form
                 onSubmit={handleCreateProject}
@@ -765,39 +1125,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {savedProjects.map((sp) => (
                     <div
                       key={sp.id}
-                      className="rounded-xl bg-[#0d0e11] border border-white/10 p-2.5 flex items-center gap-3"
+                      className="rounded-xl bg-[#0d0e11] border border-white/10 p-2.5 flex flex-col gap-2"
                     >
-                      <button
-                        type="button"
-                        onClick={() => onOpenProject(sp)}
-                        className="w-11 h-11 rounded-lg bg-[#15171c] border border-white/10 shrink-0 overflow-hidden flex items-center justify-center"
-                      >
-                        {sp.thumbnailDataUrl && (
-                          <img
-                            src={sp.thumbnailDataUrl}
-                            alt={sp.name}
-                            className="w-full h-full object-contain pixelated"
-                          />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenProject(sp)}
-                        className="flex-1 min-w-0 text-left"
-                      >
-                        <div className="text-xs font-semibold text-white truncate">{sp.name}</div>
-                        <div className="text-[11px] text-[#98a0ad] tabular-nums">
-                          {sp.width}×{sp.height}
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onOpenProject(sp)}
+                          className="w-11 h-11 rounded-lg bg-[#15171c] border border-white/10 shrink-0 overflow-hidden flex items-center justify-center"
+                        >
+                          {sp.thumbnailDataUrl && (
+                            <img
+                              src={sp.thumbnailDataUrl}
+                              alt={sp.name}
+                              className="w-full h-full object-contain pixelated"
+                            />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenProject(sp)}
+                          className="flex-1 min-w-0 text-left"
+                        >
+                          <div className="text-xs font-semibold text-white truncate">{sp.name}</div>
+                          <div className="text-[11px] text-[#98a0ad] tabular-nums">
+                            {sp.width}×{sp.height}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmDeleteId((cur) => (cur === sp.id ? null : sp.id))
+                          }
+                          className="w-9 h-9 rounded-lg bg-[#1c1f26] text-rose-400 flex items-center justify-center shrink-0"
+                          aria-label={`Delete ${sp.name}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {confirmDeleteId === sp.id && (
+                        <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-[11px] text-rose-300">
+                            Delete permanently? Cannot be undone.
+                          </span>
+                          <div className="flex items-center gap-1.5 ml-auto">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="h-7 px-2.5 rounded-md bg-[#1c1f26] text-[11px] text-[#cbd5e1]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSavedProject(sp.id)}
+                              className="h-7 px-2.5 rounded-md bg-rose-500 text-white text-[11px] font-bold"
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteSavedProject(sp.id)}
-                        className="w-9 h-9 rounded-lg bg-[#1c1f26] text-rose-400 flex items-center justify-center shrink-0"
-                        aria-label={`Delete ${sp.name}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      )}
                     </div>
                   ))}
                 </div>

@@ -49,8 +49,9 @@ export const TOOL_REGISTRY: Record<ToolId, ToolDefinition> = {
   },
   select: {
     id: 'select',
-    label: 'Box Select',
+    label: 'Select',
     shortLabel: 'Select',
+    supportsSubOptions: true,
   },
   lasso: {
     id: 'lasso',
