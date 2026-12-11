@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0d0e11"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" stroke="#23262f" stroke-width="4"/>
+  <!-- Crisp Isometric Pixel Cube Emblem -->
+  <polygon points="256,112 384,176 256,240 128,176" fill="#a3e635"/>
+  <polygon points="128,176 256,240 256,392 128,328" fill="#65a30d"/>
+  <polygon points="384,176 256,240 256,392 384,328" fill="#3f6212"/>
+  <rect x="240" y="160" width="32" height="32" fill="#ecfccb"/>
+</svg>
