@@ -6,6 +6,7 @@ export type ToolId =
   | 'fill'
   | 'select'
   | 'lasso'
+  | 'shape'
   | 'sprite'
   | 'layers'
   | 'shade'
@@ -13,6 +14,54 @@ export type ToolId =
   | 'mirror'
   | 'push'
   | 'pan';
+
+export type ShapeCategory = '2d' | 'iso';
+
+export type ShapeKind =
+  | 'line'
+  | 'box'
+  | 'round'
+  | 'triangle'
+  | 'isoLine'
+  | 'isoTile'
+  | 'isoCube'
+  | 'isoStairs'
+  | 'isoRamp'
+  | 'isoCylinder'
+  | 'isoDome';
+
+export type LineDirectionMode = 'horiz' | 'vert' | 'free' | 'diag';
+export type TriangleStyle = 'isosceles' | 'right';
+export type CardinalDir = 'up' | 'right' | 'down' | 'left';
+export type CubeEdgeStyle = 'none' | 'inner' | 'full';
+export type IsoFacing = 'left' | 'right';
+
+export interface ShapeOverlayState {
+  kind: ShapeKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  // For line / isoLine overlay endpoints relative to (x, y) or explicit p0/p1
+  x2?: number;
+  y2?: number;
+  // Shape-specific params
+  filled: boolean;
+  lineMode: LineDirectionMode;
+  isoStep: number; // 1..4 horizontal pixels per row
+  triStyle: TriangleStyle;
+  triDir: CardinalDir;
+  cubeEdgeStyle: CubeEdgeStyle;
+  stairsSteps: number; // 2..8
+  stairsRise: number; // 1..6
+  isoFacing: IsoFacing;
+  autoShade: boolean;
+}
+
+export interface TwoPointLineState {
+  start: Point | null;
+  end: Point | null;
+}
 
 export type GridStyle = 'square' | 'iso' | 'guides';
 
@@ -96,6 +145,18 @@ export interface AppSettings {
   pushCursorMode: boolean;
   pixelPerfect: boolean;
   brushSize: number;
+  shapeCategory: ShapeCategory;
+  shapeKind: ShapeKind;
+  shapeFilled: boolean;
+  shapeLineMode2D: 'horiz' | 'vert' | 'free';
+  shapeLineModeIso: 'horiz' | 'vert' | 'diag';
+  shapeIsoStep: number;
+  shapeTriStyle: TriangleStyle;
+  shapeTriDir: CardinalDir;
+  shapeCubeEdgeStyle: CubeEdgeStyle;
+  shapeStairsSteps: number;
+  shapeStairsRise: number;
+  shapeIsoFacing: IsoFacing;
   autoShade: boolean;
   castShadow: boolean;
   lightDirection: LightDirection;

@@ -16,12 +16,22 @@ import {
   setPixel,
 } from '../core/pixelBuffer';
 import {
+  computeOverlayShapePixels,
+  computeTwoPointLine,
+  getCubeTopHeight,
+  getShapeOverlayBounds,
+} from '../core/shapeAlgorithms';
+import {
   GridStyle,
   Layer,
+  LightDirection,
   Point,
   RGBA,
   SelectionState,
+  ShapeKind,
+  ShapeOverlayState,
   ToolId,
+  TwoPointLineState,
   ViewportTransform,
 } from '../core/types';
 
@@ -40,6 +50,7 @@ interface CanvasStageProps {
   gridSpacing: number;
   gridOpacity: number;
   pushCursorMode: boolean;
+  lightDirection: LightDirection;
   shadeMode: 'lighten' | 'darken';
   shadeToolMode: 'brush' | 'fill';
   symmetryEnabled: boolean;
@@ -47,6 +58,13 @@ interface CanvasStageProps {
   selection: SelectionState | null;
   selectionMode: 'bounds' | 'pixels';
   shadowPreviewStamps: { x: number; y: number; color: RGBA }[] | null;
+  shapeOverlay: ShapeOverlayState | null;
+  shapeInputMode: boolean;
+  shapeKind: ShapeKind;
+  shapeLineMode2D: 'horiz' | 'vert' | 'free';
+  shapeLineModeIso: 'horiz' | 'vert' | 'diag';
+  shapeIsoStep: number;
+  twoPointLine: TwoPointLineState;
   initialViewport?: ViewportTransform | null;
   pushTriggerCount: number;
   pushHolding: boolean;
@@ -57,6 +75,8 @@ interface CanvasStageProps {
   onChangeSelection: (sel: SelectionState | null) => void;
   onEnsureSelectionPixelsFloating: () => SelectionState | null;
   onCommitFloatingIfNeeded: () => void;
+  onUpdateShapeOverlay: (next: ShapeOverlayState | null) => void;
+  onUpdateTwoPointLine: (next: TwoPointLineState) => void;
 }
 
 export const CanvasStage: React.FC<CanvasStageProps> = ({
@@ -74,6 +94,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   gridSpacing,
   gridOpacity,
   pushCursorMode,
+  lightDirection,
   shadeMode,
   shadeToolMode,
   symmetryEnabled,
@@ -81,6 +102,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   selection,
   selectionMode,
   shadowPreviewStamps,
+  shapeOverlay,
+  shapeInputMode,
+  shapeKind,
+  shapeLineMode2D,
+  shapeLineModeIso,
+  shapeIsoStep,
+  twoPointLine,
   initialViewport,
   pushTriggerCount,
   pushHolding,
@@ -91,6 +119,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onChangeSelection,
   onEnsureSelectionPixelsFloating,
   onCommitFloatingIfNeeded,
+  onUpdateShapeOverlay,
+  onUpdateTwoPointLine,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -133,6 +163,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     | 'select-new'
     | 'select-move'
     | 'select-resize'
+    | 'shape-move'
+    | 'shape-resize'
+    | 'shape-endpoint'
+    | 'two-point-start'
+    | 'two-point-end'
     | 'lasso'
     | 'push-cursor'
   >(null);
@@ -143,6 +178,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const workingBuffer = useRef<Uint8ClampedArray | null>(null);
   const selectAnchor = useRef<Point | null>(null);
   const resizeCorner = useRef<'tl' | 'tr' | 'bl' | 'br' | null>(null);
+  const shapeResizeAnchor = useRef<{
+    corner: 'tl' | 'tr' | 'bl' | 'br';
+    anchorX: number;
+    anchorY: number;
+    origOverlay: ShapeOverlayState;
+  } | null>(null);
+  const shapeEndpointWhich = useRef<'start' | 'end' | null>(null);
+  const shapeMoveStart = useRef<{
+    px: number;
+    py: number;
+    origX: number;
+    origY: number;
+    origX2?: number;
+    origY2?: number;
+  } | null>(null);
   const moveStart = useRef<{ px: number; py: number; origX: number; origY: number } | null>(null);
   const lassoPoints = useRef<Point[]>([]);
   const trackpadPrev = useRef<{ clientX: number; clientY: number; accX: number; accY: number } | null>(
@@ -415,6 +465,43 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
     }
 
+    // Live Shape Overlay Preview Pixels
+    if (shapeOverlay) {
+      const stamps = computeOverlayShapePixels(shapeOverlay, hexToRgba(activeColor), lightDirection);
+      for (const p of stamps) {
+        setPixel(composited, width, height, p.x, p.y, p.color);
+        const mx = getMirrorX(p.x);
+        if (mx !== null) {
+          setPixel(composited, width, height, mx, p.y, p.color);
+        }
+      }
+    } else if (
+      activeTool === 'shape' &&
+      (shapeKind === 'line' || shapeKind === 'isoLine') &&
+      twoPointLine.start
+    ) {
+      const activeRgba = hexToRgba(activeColor);
+      if (twoPointLine.end) {
+        const lineRes = computeTwoPointLine({
+          kind: shapeKind,
+          start: twoPointLine.start,
+          end: twoPointLine.end,
+          lineMode: shapeKind === 'line' ? shapeLineMode2D : shapeLineModeIso,
+          isoStep: shapeIsoStep,
+          color: activeRgba,
+        });
+        for (const p of lineRes.stamps) {
+          setPixel(composited, width, height, p.x, p.y, p.color);
+          const mx = getMirrorX(p.x);
+          if (mx !== null) {
+            setPixel(composited, width, height, mx, p.y, p.color);
+          }
+        }
+      } else {
+        setPixel(composited, width, height, twoPointLine.start.x, twoPointLine.start.y, activeRgba);
+      }
+    }
+
     const offscreen = document.createElement('canvas');
     offscreen.width = width;
     offscreen.height = height;
@@ -615,6 +702,148 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       ctx.fillText(`${selection.height}`, sx + sw + 18, sy + sh / 2);
     }
 
+    // Interactive Shape Preview Overlay (Guides, Handles & Live Measurements)
+    if (shapeOverlay) {
+      const bounds = getShapeOverlayBounds(shapeOverlay);
+      const sx = offsetX + bounds.x * scale;
+      const sy = offsetY + bounds.y * scale;
+      const sw = bounds.width * scale;
+      const sh = bounds.height * scale;
+
+      ctx.fillStyle = 'rgba(163, 230, 53, 0.06)';
+      ctx.fillRect(sx, sy, sw, sh);
+
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#0d0e11';
+      ctx.strokeRect(sx, sy, sw, sh);
+
+      ctx.strokeStyle = shapeInputMode ? '#38bdf8' : '#a3e635';
+      ctx.setLineDash([4, 4]);
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.setLineDash([]);
+
+      if (!shapeInputMode) {
+        if (shapeOverlay.kind === 'line' || shapeOverlay.kind === 'isoLine') {
+          const lineRes = computeTwoPointLine({
+            kind: shapeOverlay.kind,
+            start: { x: shapeOverlay.x, y: shapeOverlay.y },
+            end: {
+              x: shapeOverlay.x2 ?? shapeOverlay.x + shapeOverlay.width - 1,
+              y: shapeOverlay.y2 ?? shapeOverlay.y + shapeOverlay.height - 1,
+            },
+            lineMode: shapeOverlay.lineMode,
+            isoStep: shapeOverlay.isoStep,
+            color: { r: 255, g: 255, b: 255, a: 255 },
+          });
+          const p0x = offsetX + (shapeOverlay.x + 0.5) * scale;
+          const p0y = offsetY + (shapeOverlay.y + 0.5) * scale;
+          const p1x = offsetX + (lineRes.snappedEnd.x + 0.5) * scale;
+          const p1y = offsetY + (lineRes.snappedEnd.y + 0.5) * scale;
+
+          ctx.fillStyle = 'rgba(163, 230, 53, 0.4)';
+          ctx.strokeStyle = '#a3e635';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(p0x, p0y, 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.4)';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(p1x, p1y, 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          const corners = [
+            { x: sx, y: sy },
+            { x: sx + sw, y: sy },
+            { x: sx, y: sy + sh },
+            { x: sx + sw, y: sy + sh },
+          ];
+          for (const c of corners) {
+            ctx.fillStyle = 'rgba(163, 230, 53, 0.35)';
+            ctx.strokeStyle = '#a3e635';
+            ctx.lineWidth = 1.75;
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, 8, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+
+      // Live measurement pill above overlay
+      ctx.font = '600 11px "JetBrains Mono", monospace';
+      const labelW = ctx.measureText(bounds.label).width + 14;
+      const lx = Math.max(6, Math.min(cw - labelW - 6, sx + sw / 2 - labelW / 2));
+      const ly = sy - 26 >= 6 ? sy - 26 : Math.min(ch - 26, sy + sh + 6);
+      ctx.fillStyle = 'rgba(13, 14, 17, 0.9)';
+      ctx.fillRect(lx, ly, labelW, 20);
+      ctx.strokeStyle = shapeInputMode ? 'rgba(56, 189, 248, 0.6)' : 'rgba(163, 230, 53, 0.6)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx, ly, labelW, 20);
+      ctx.fillStyle = shapeInputMode ? '#38bdf8' : '#a3e635';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(bounds.label, lx + labelW / 2, ly + 10);
+    } else if (
+      activeTool === 'shape' &&
+      (shapeKind === 'line' || shapeKind === 'isoLine') &&
+      twoPointLine.start
+    ) {
+      // 2-Point Line Start & End markers
+      const drawPin = (p: Point, colorHex: string, tag: string) => {
+        const px = offsetX + p.x * scale;
+        const py = offsetY + p.y * scale;
+        ctx.strokeStyle = '#0d0e11';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(px, py, scale, scale);
+        ctx.strokeStyle = colorHex;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(px, py, scale, scale);
+
+        ctx.font = '700 10px "JetBrains Mono", monospace';
+        ctx.fillStyle = 'rgba(13, 14, 17, 0.9)';
+        ctx.fillRect(px, py - 18, 16, 15);
+        ctx.fillStyle = colorHex;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tag, px + 8, py - 10);
+      };
+
+      drawPin(twoPointLine.start, '#a3e635', 'S');
+      if (twoPointLine.end) {
+        const lineRes = computeTwoPointLine({
+          kind: shapeKind,
+          start: twoPointLine.start,
+          end: twoPointLine.end,
+          lineMode: shapeKind === 'line' ? shapeLineMode2D : shapeLineModeIso,
+          isoStep: shapeIsoStep,
+          color: { r: 255, g: 255, b: 255, a: 255 },
+        });
+        drawPin(lineRes.snappedEnd, '#38bdf8', 'E');
+
+        const midX =
+          offsetX + ((twoPointLine.start.x + lineRes.snappedEnd.x + 1) / 2) * scale;
+        const minY = Math.min(twoPointLine.start.y, lineRes.snappedEnd.y);
+        const topY = offsetY + minY * scale;
+        ctx.font = '600 11px "JetBrains Mono", monospace';
+        const labelW = ctx.measureText(lineRes.label).width + 14;
+        const lx = Math.max(6, Math.min(cw - labelW - 6, midX - labelW / 2));
+        const ly = Math.max(6, topY - 26);
+        ctx.fillStyle = 'rgba(13, 14, 17, 0.9)';
+        ctx.fillRect(lx, ly, labelW, 20);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx, ly, labelW, 20);
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lineRes.label, lx + labelW / 2, ly + 10);
+      }
+    }
+
     // Trackpad PUSH Cursor Crosshair
     if (pushCursorMode) {
       const cx = offsetX + cursor.x * scale;
@@ -644,7 +873,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     ctx.restore();
   }, [
+    activeColor,
     activeLayerId,
+    activeTool,
     cursor,
     getMirrorX,
     gridOpacity,
@@ -653,14 +884,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     height,
     isometricGrid,
     layers,
+    lightDirection,
     pixelGrid,
     pushCursorMode,
     redrawTick,
     selection,
     selectionMode,
     shadowPreviewStamps,
+    shapeInputMode,
+    shapeIsoStep,
+    shapeKind,
+    shapeLineMode2D,
+    shapeLineModeIso,
+    shapeOverlay,
     symmetryColumn,
     symmetryEnabled,
+    twoPointLine,
     viewport,
     width,
   ]);
@@ -897,6 +1136,105 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       setRedrawTick((v) => v + 1);
       return;
     }
+
+    if (activeTool === 'shape') {
+      if (shapeOverlay && containerRef.current) {
+        const rect = containerRef.current.getBoundingClientRect();
+        const { offsetX, offsetY, scale } = viewportRef.current;
+        const lx = e.clientX - rect.left;
+        const ly = e.clientY - rect.top;
+        const bounds = getShapeOverlayBounds(shapeOverlay);
+
+        if (!shapeInputMode) {
+          if (shapeOverlay.kind === 'line' || shapeOverlay.kind === 'isoLine') {
+            const lineRes = computeTwoPointLine({
+              kind: shapeOverlay.kind,
+              start: { x: shapeOverlay.x, y: shapeOverlay.y },
+              end: {
+                x: shapeOverlay.x2 ?? shapeOverlay.x + shapeOverlay.width - 1,
+                y: shapeOverlay.y2 ?? shapeOverlay.y + shapeOverlay.height - 1,
+              },
+              lineMode: shapeOverlay.lineMode,
+              isoStep: shapeOverlay.isoStep,
+              color: { r: 255, g: 255, b: 255, a: 255 },
+            });
+            const p0x = offsetX + (shapeOverlay.x + 0.5) * scale;
+            const p0y = offsetY + (shapeOverlay.y + 0.5) * scale;
+            const p1x = offsetX + (lineRes.snappedEnd.x + 0.5) * scale;
+            const p1y = offsetY + (lineRes.snappedEnd.y + 0.5) * scale;
+
+            if (Math.hypot(lx - p0x, ly - p0y) <= 22) {
+              strokeMode.current = 'shape-endpoint';
+              shapeEndpointWhich.current = 'start';
+              return;
+            }
+            if (Math.hypot(lx - p1x, ly - p1y) <= 22) {
+              strokeMode.current = 'shape-endpoint';
+              shapeEndpointWhich.current = 'end';
+              return;
+            }
+          } else {
+            const sx = offsetX + bounds.x * scale;
+            const sy = offsetY + bounds.y * scale;
+            const sw = bounds.width * scale;
+            const sh = bounds.height * scale;
+            const corners: { id: 'tl' | 'tr' | 'bl' | 'br'; x: number; y: number }[] = [
+              { id: 'tl', x: sx, y: sy },
+              { id: 'tr', x: sx + sw, y: sy },
+              { id: 'bl', x: sx, y: sy + sh },
+              { id: 'br', x: sx + sw, y: sy + sh },
+            ];
+            for (const c of corners) {
+              if (Math.hypot(lx - c.x, ly - c.y) <= 22) {
+                strokeMode.current = 'shape-resize';
+                shapeResizeAnchor.current = {
+                  corner: c.id,
+                  anchorX:
+                    c.id === 'tl' || c.id === 'bl' ? bounds.x + bounds.width - 1 : bounds.x,
+                  anchorY:
+                    c.id === 'tl' || c.id === 'tr' ? bounds.y + bounds.height - 1 : bounds.y,
+                  origOverlay: shapeOverlay,
+                };
+                return;
+              }
+            }
+          }
+        }
+
+        // Body hit-test (with touch padding) to move overlay position
+        const sx = offsetX + bounds.x * scale;
+        const sy = offsetY + bounds.y * scale;
+        const sw = bounds.width * scale;
+        const sh = bounds.height * scale;
+        const pad = 16;
+        if (lx >= sx - pad && lx <= sx + sw + pad && ly >= sy - pad && ly <= sy + sh + pad) {
+          strokeMode.current = 'shape-move';
+          shapeMoveStart.current = {
+            px: pt.x,
+            py: pt.y,
+            origX: shapeOverlay.x,
+            origY: shapeOverlay.y,
+            origX2: shapeOverlay.x2,
+            origY2: shapeOverlay.y2,
+          };
+          return;
+        }
+        return;
+      }
+
+      // 2-Point Tap-to-Line workflow when Line or Iso Line is active without an overlay
+      if (shapeKind === 'line' || shapeKind === 'isoLine') {
+        if (!twoPointLine.start) {
+          strokeMode.current = 'two-point-start';
+          pendingTapPoint.current = pt;
+        } else {
+          strokeMode.current = 'two-point-end';
+          pendingTapPoint.current = pt;
+          onUpdateTwoPointLine({ start: twoPointLine.start, end: pt });
+        }
+      }
+      return;
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1078,6 +1416,100 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    if (strokeMode.current === 'shape-move' && shapeMoveStart.current && shapeOverlay) {
+      const dx = pt.x - shapeMoveStart.current.px;
+      const dy = pt.y - shapeMoveStart.current.py;
+      onUpdateShapeOverlay({
+        ...shapeOverlay,
+        x: shapeMoveStart.current.origX + dx,
+        y: shapeMoveStart.current.origY + dy,
+        x2:
+          shapeMoveStart.current.origX2 !== undefined
+            ? shapeMoveStart.current.origX2 + dx
+            : undefined,
+        y2:
+          shapeMoveStart.current.origY2 !== undefined
+            ? shapeMoveStart.current.origY2 + dy
+            : undefined,
+      });
+      return;
+    }
+
+    if (
+      strokeMode.current === 'shape-endpoint' &&
+      shapeEndpointWhich.current &&
+      shapeOverlay
+    ) {
+      if (shapeEndpointWhich.current === 'start') {
+        onUpdateShapeOverlay({
+          ...shapeOverlay,
+          x: pt.x,
+          y: pt.y,
+        });
+      } else {
+        onUpdateShapeOverlay({
+          ...shapeOverlay,
+          x2: pt.x,
+          y2: pt.y,
+        });
+      }
+      return;
+    }
+
+    if (
+      strokeMode.current === 'shape-resize' &&
+      shapeResizeAnchor.current &&
+      shapeOverlay &&
+      !shapeInputMode
+    ) {
+      const { anchorX, anchorY, origOverlay } = shapeResizeAnchor.current;
+      const nx = Math.min(anchorX, pt.x);
+      const ny = Math.min(anchorY, pt.y);
+      const minW =
+        origOverlay.kind === 'isoStairs' || origOverlay.kind === 'isoRamp'
+          ? 6
+          : origOverlay.kind === 'isoDome'
+            ? 5
+            : origOverlay.kind === 'isoCube' || origOverlay.kind === 'isoCylinder'
+              ? 4
+              : 2;
+      const nw = Math.max(minW, Math.abs(pt.x - anchorX) + 1);
+      let nh = Math.max(2, Math.abs(pt.y - anchorY) + 1);
+      let nextRise = origOverlay.stairsRise;
+
+      if (origOverlay.kind === 'isoCube') {
+        nh = Math.max(getCubeTopHeight(nw) + 2, nh);
+      } else if (origOverlay.kind === 'isoRamp') {
+        nh = Math.max(getCubeTopHeight(nw) + 3, nh);
+      } else if (origOverlay.kind === 'isoCylinder') {
+        nh = Math.max(6, nh);
+      } else if (origOverlay.kind === 'isoDome') {
+        nh = Math.max(5, nh);
+      } else if (origOverlay.kind === 'isoStairs') {
+        const topH = getCubeTopHeight(nw);
+        nextRise = Math.max(
+          1,
+          Math.min(6, Math.round(Math.max(origOverlay.stairsSteps, nh - topH) / origOverlay.stairsSteps))
+        );
+        nh = topH + origOverlay.stairsSteps * nextRise;
+      }
+
+      onUpdateShapeOverlay({
+        ...shapeOverlay,
+        x: nx,
+        y: ny,
+        width: nw,
+        height: nh,
+        stairsRise: nextRise,
+      });
+      return;
+    }
+
+    if (strokeMode.current === 'two-point-end' && twoPointLine.start) {
+      onUpdateTwoPointLine({ start: twoPointLine.start, end: pt });
+      return;
+    }
+
     if (strokeMode.current === 'lasso') {
       const last = lassoPoints.current[lassoPoints.current.length - 1];
       if (!last || last.x !== pt.x || last.y !== pt.y) {
@@ -1157,6 +1589,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
       rawPoints.current = [];
       shadedThisStroke.current.clear();
+    } else if (mode === 'two-point-start' && pendingTapPoint.current) {
+      onUpdateTwoPointLine({ start: pendingTapPoint.current, end: null });
+      pendingTapPoint.current = null;
+    } else if (mode === 'two-point-end' && pendingTapPoint.current) {
+      pendingTapPoint.current = null;
     } else if (mode === 'lasso') {
       const res = rasterizePolygonMask(lassoPoints.current, width, height);
       lassoPoints.current = [];
@@ -1174,6 +1611,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     selectAnchor.current = null;
     resizeCorner.current = null;
+    shapeResizeAnchor.current = null;
+    shapeEndpointWhich.current = null;
+    shapeMoveStart.current = null;
     moveStart.current = null;
     trackpadPrev.current = null;
   };

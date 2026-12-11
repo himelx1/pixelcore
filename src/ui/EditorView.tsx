@@ -41,27 +41,40 @@ import {
   setPixel,
 } from '../core/pixelBuffer';
 import {
+  computeOverlayShapePixels,
+  computeTwoPointLine,
+  getCubeTopHeight,
+  getDefaultOverlaySize,
+  getShapeOverlayBounds,
+} from '../core/shapeAlgorithms';
+import {
   saveEditorSession,
   saveProject,
   saveUserSprite,
 } from '../core/storage';
 import {
   AppSettings,
+  CardinalDir,
+  CubeEdgeStyle,
   EditorSessionState,
   FloatingBuffer,
   Layer,
   LightDirection,
   Project,
   SelectionState,
+  ShapeCategory,
+  ShapeKind,
+  ShapeOverlayState,
   SpriteItem,
   ToolId,
+  TwoPointLineState,
   ViewportTransform,
 } from '../core/types';
 import { getToolDef, TOOL_REGISTRY } from '../tools/toolRegistry';
 import { CanvasStage } from './CanvasStage';
 import { ColorPickerModal } from './ColorPickerModal';
 import { ExportModal } from './ExportModal';
-import { ToolIcon } from './Icons';
+import { ShapeIcon, ToolIcon } from './Icons';
 import { LayersDrawer } from './LayersDrawer';
 import { SelectionActionBar, SelectionShadowConfig } from './SelectionActionBar';
 import { SpriteLibraryModal } from './SpriteLibraryModal';
@@ -75,6 +88,30 @@ interface EditorViewProps {
   onProjectSaved: (updated: Project) => void;
   onOpenSettings: () => void;
 }
+
+const SHAPES_2D: { id: ShapeKind; label: string }[] = [
+  { id: 'line', label: 'Line' },
+  { id: 'box', label: 'Box' },
+  { id: 'round', label: 'Round' },
+  { id: 'triangle', label: 'Triangle' },
+];
+
+const SHAPES_ISO: { id: ShapeKind; label: string }[] = [
+  { id: 'isoLine', label: 'Iso Line' },
+  { id: 'isoTile', label: 'Iso Tile' },
+  { id: 'isoCube', label: 'Iso Cube' },
+  { id: 'isoStairs', label: 'Iso Stairs' },
+  { id: 'isoRamp', label: 'Iso Ramp' },
+  { id: 'isoCylinder', label: 'Iso Cylinder' },
+  { id: 'isoDome', label: 'Iso Dome' },
+];
+
+const TRI_DIRS: CardinalDir[] = ['up', 'right', 'down', 'left'];
+const CUBE_EDGES: { id: CubeEdgeStyle; label: string }[] = [
+  { id: 'none', label: 'None' },
+  { id: 'inner', label: 'Inner' },
+  { id: 'full', label: 'Full' },
+];
 
 export const EditorView: React.FC<EditorViewProps> = ({
   project: initialProject,
@@ -98,6 +135,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [selectionMode, setSelectionMode] = useState<'bounds' | 'pixels'>('pixels');
   const [clipboard, setClipboard] = useState<FloatingBuffer | null>(null);
   const [shadowPreviewCfg, setShadowPreviewCfg] = useState<SelectionShadowConfig | null>(null);
+
+  // Shape Tool: 2-Step Preview Overlay, Drag/Input Mode, and 2-Point Line State
+  const [shapeOverlay, setShapeOverlay] = useState<ShapeOverlayState | null>(null);
+  const [shapeInputMode, setShapeInputMode] = useState(false);
+  const [twoPointLine, setTwoPointLine] = useState<TwoPointLineState>({ start: null, end: null });
+  const [shapeInputDrafts, setShapeInputDrafts] = useState<Record<string, string>>({});
+  const [focusedShapeField, setFocusedShapeField] = useState<string | null>(null);
 
   const shadeSwipeStartRef = useRef<{ kind: 'mode' | 'tone'; x: number } | null>(null);
 
@@ -863,6 +907,140 @@ export const EditorView: React.FC<EditorViewProps> = ({
     }
   };
 
+  const stampStampsToActiveLayer = useCallback(
+    (stamps: { x: number; y: number; color: ReturnType<typeof hexToRgba> }[], toastMsg: string) => {
+      if (stamps.length === 0) return;
+      const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
+      if (!activeLayer) return;
+      const next = cloneBuffer(activeLayer.data);
+      for (const p of stamps) {
+        setPixel(next, proj.width, proj.height, p.x, p.y, p.color);
+        if (settings.symmetryEnabled && settings.symmetryColumn !== null) {
+          const mx = settings.symmetryColumn * 2 - 1 - p.x;
+          if (mx >= 0 && mx < proj.width) {
+            setPixel(next, proj.width, proj.height, mx, p.y, p.color);
+          }
+        }
+      }
+      handleCommitStroke(next);
+      showToast(toastMsg);
+    },
+    [
+      handleCommitStroke,
+      proj.activeLayerId,
+      proj.layers,
+      proj.width,
+      proj.height,
+      settings.symmetryColumn,
+      settings.symmetryEnabled,
+      showToast,
+    ]
+  );
+
+  const buildCenteredOverlay = useCallback(
+    (kind: ShapeKind, customSettings?: Partial<AppSettings>): ShapeOverlayState => {
+      const s = { ...settings, ...(customSettings ?? {}) };
+      const defSize = getDefaultOverlaySize(kind, proj.width, proj.height);
+      const x = Math.max(0, Math.floor((proj.width - defSize.width) / 2));
+      const y = Math.max(0, Math.floor((proj.height - defSize.height) / 2));
+      const lineMode = kind === 'line' ? s.shapeLineMode2D : s.shapeLineModeIso;
+      let x2 = x + defSize.width - 1;
+      let y2 = y + defSize.height - 1;
+      if (kind === 'line' || kind === 'isoLine') {
+        if (lineMode === 'horiz') y2 = y;
+        else if (lineMode === 'vert') x2 = x;
+        else if (kind === 'isoLine' && lineMode === 'diag') {
+          const rows = Math.max(2, Math.floor(defSize.width / s.shapeIsoStep));
+          x2 = x + rows * s.shapeIsoStep;
+          y2 = y + rows;
+        }
+      }
+      return {
+        kind,
+        x,
+        y,
+        width: defSize.width,
+        height: defSize.height,
+        x2,
+        y2,
+        filled: s.shapeFilled,
+        lineMode,
+        isoStep: s.shapeIsoStep,
+        triStyle: s.shapeTriStyle,
+        triDir: s.shapeTriDir,
+        cubeEdgeStyle: s.shapeCubeEdgeStyle,
+        stairsSteps: s.shapeStairsSteps,
+        stairsRise: s.shapeStairsRise,
+        isoFacing: s.shapeIsoFacing,
+        autoShade: s.autoShade,
+      };
+    },
+    [proj.height, proj.width, settings]
+  );
+
+  const handleSpawnShapeOverlay = () => {
+    setTwoPointLine({ start: null, end: null });
+    setShapeInputDrafts({});
+    setFocusedShapeField(null);
+    setShapeOverlay(buildCenteredOverlay(settings.shapeKind));
+  };
+
+  const handleCommitShapeOverlay = () => {
+    if (!shapeOverlay) return;
+    const stamps = computeOverlayShapePixels(
+      shapeOverlay,
+      hexToRgba(proj.activeColor),
+      proj.lightDirection
+    );
+    const bounds = getShapeOverlayBounds(shapeOverlay);
+    stampStampsToActiveLayer(stamps, `Stamped ${bounds.label}`);
+    setShapeOverlay(null);
+    setShapeInputDrafts({});
+    setFocusedShapeField(null);
+  };
+
+  const handleCommitTwoPointLine = () => {
+    if (
+      (settings.shapeKind !== 'line' && settings.shapeKind !== 'isoLine') ||
+      !twoPointLine.start ||
+      !twoPointLine.end
+    ) {
+      return;
+    }
+    const lineRes = computeTwoPointLine({
+      kind: settings.shapeKind,
+      start: twoPointLine.start,
+      end: twoPointLine.end,
+      lineMode: settings.shapeKind === 'line' ? settings.shapeLineMode2D : settings.shapeLineModeIso,
+      isoStep: settings.shapeIsoStep,
+      color: hexToRgba(proj.activeColor),
+    });
+    stampStampsToActiveLayer(lineRes.stamps, `Filled ${lineRes.label}`);
+    setTwoPointLine({ start: null, end: null });
+  };
+
+  const handleSwitchShapeCategory = (cat: ShapeCategory) => {
+    const is2D = SHAPES_2D.some((s) => s.id === settings.shapeKind);
+    let nextKind = settings.shapeKind;
+    if (cat === '2d' && !is2D) nextKind = 'box';
+    else if (cat === 'iso' && is2D) nextKind = 'isoCube';
+    onUpdateSettings({ ...settings, shapeCategory: cat, shapeKind: nextKind });
+    setTwoPointLine({ start: null, end: null });
+    if (shapeOverlay && nextKind !== shapeOverlay.kind) {
+      setShapeOverlay(buildCenteredOverlay(nextKind, { shapeCategory: cat, shapeKind: nextKind }));
+      setShapeInputDrafts({});
+    }
+  };
+
+  const handleSelectShapeKind = (kind: ShapeKind) => {
+    onUpdateSettings({ ...settings, shapeKind: kind });
+    setTwoPointLine({ start: null, end: null });
+    if (shapeOverlay) {
+      setShapeOverlay(buildCenteredOverlay(kind, { shapeKind: kind }));
+      setShapeInputDrafts({});
+    }
+  };
+
   const handleToolClick = (id: ToolId) => {
     const def = getToolDef(id);
     if (def.isAction) {
@@ -880,6 +1058,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
         });
       } else if (id === 'push') {
         setOpenDrawerBar('none');
+        setShapeOverlay(null);
+        setTwoPointLine({ start: null, end: null });
         onUpdateSettings({ ...settings, pushCursorMode: !settings.pushCursorMode });
       }
       return;
@@ -887,6 +1067,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setOpenDrawerBar('none');
     if (id !== 'select' && id !== 'lasso' && selection) {
       commitFloatingIfNeeded();
+    }
+    if (id !== 'shape') {
+      setShapeOverlay(null);
+      setTwoPointLine({ start: null, end: null });
     }
     setActiveTool(id);
   };
@@ -978,6 +1162,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           gridSpacing={settings.gridSpacing}
           gridOpacity={settings.gridOpacity}
           pushCursorMode={settings.pushCursorMode}
+          lightDirection={proj.lightDirection}
           shadeMode={settings.shadeMode}
           shadeToolMode={settings.shadeToolMode}
           symmetryEnabled={settings.symmetryEnabled}
@@ -985,6 +1170,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
           selection={selection}
           selectionMode={selectionMode}
           shadowPreviewStamps={shadowPreviewStamps}
+          shapeOverlay={activeTool === 'shape' && !settings.pushCursorMode ? shapeOverlay : null}
+          shapeInputMode={shapeInputMode}
+          shapeKind={settings.shapeKind}
+          shapeLineMode2D={settings.shapeLineMode2D}
+          shapeLineModeIso={settings.shapeLineModeIso}
+          shapeIsoStep={settings.shapeIsoStep}
+          twoPointLine={twoPointLine}
           initialViewport={viewportRef.current}
           pushTriggerCount={pushTriggerCount}
           pushHolding={pushHolding}
@@ -998,6 +1190,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
           onChangeSelection={setSelection}
           onEnsureSelectionPixelsFloating={ensureFloatingState}
           onCommitFloatingIfNeeded={commitFloatingIfNeeded}
+          onUpdateShapeOverlay={setShapeOverlay}
+          onUpdateTwoPointLine={setTwoPointLine}
         />
 
         {/* Toast Feedback (Zero Emojis) */}
@@ -1336,6 +1530,531 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   />
                 </label>
               </div>
+            </div>
+          </div>
+        ) : activeTool === 'shape' && !settings.pushCursorMode ? (
+          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
+            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-col gap-1.5">
+              {/* Row 1: 2D / Iso Switcher + Curated Shape List */}
+              <div className="flex items-center gap-1.5">
+                <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10 shrink-0">
+                  {(['2d', 'iso'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => handleSwitchShapeCategory(cat)}
+                      className={`h-7 px-2.5 rounded-md text-[11px] font-bold uppercase transition ${
+                        settings.shapeCategory === cat
+                          ? 'bg-[#a3e635] text-[#0d0e11]'
+                          : 'text-[#98a0ad] hover:text-white'
+                      }`}
+                    >
+                      {cat === '2d' ? '2D' : 'Iso'}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 min-w-0">
+                  {(settings.shapeCategory === '2d' ? SHAPES_2D : SHAPES_ISO).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => handleSelectShapeKind(s.id)}
+                      className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium shrink-0 transition ${
+                        settings.shapeKind === s.id
+                          ? 'bg-[#a3e635] text-[#0d0e11] font-bold'
+                          : 'bg-[#1c1f26] text-[#cbd5e1]'
+                      }`}
+                    >
+                      <ShapeIcon kind={s.id} className="w-3.5 h-3.5" />
+                      <span>{s.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Row 2: Contextual Options for Selected Shape + Add / 2-Point Fill */}
+              <div className="flex items-center justify-between gap-1.5 flex-wrap pt-1 border-t border-white/5">
+                {/* Shape-Specific Style Controls */}
+                <div className="flex items-center gap-1 flex-wrap">
+                  {settings.shapeKind === 'line' ? (
+                    <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10">
+                      {(['horiz', 'vert', 'free'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            onUpdateSettings({ ...settings, shapeLineMode2D: m });
+                            if (shapeOverlay) {
+                              setShapeOverlay({
+                                ...shapeOverlay,
+                                lineMode: m,
+                                y2: m === 'horiz' ? shapeOverlay.y : shapeOverlay.y2,
+                                x2: m === 'vert' ? shapeOverlay.x : shapeOverlay.x2,
+                              });
+                            }
+                          }}
+                          className={`h-7 px-2 rounded-md text-[11px] font-semibold capitalize ${
+                            settings.shapeLineMode2D === m
+                              ? 'bg-[#a3e635] text-[#0d0e11]'
+                              : 'text-[#cbd5e1]'
+                          }`}
+                        >
+                          {m === 'horiz' ? 'Horiz' : m === 'vert' ? 'Vert' : 'Free'}
+                        </button>
+                      ))}
+                    </div>
+                  ) : settings.shapeKind === 'isoLine' ? (
+                    <>
+                      <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10">
+                        {(['horiz', 'vert', 'diag'] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => {
+                              onUpdateSettings({ ...settings, shapeLineModeIso: m });
+                              if (shapeOverlay) {
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  lineMode: m,
+                                  y2: m === 'horiz' ? shapeOverlay.y : shapeOverlay.y2,
+                                  x2: m === 'vert' ? shapeOverlay.x : shapeOverlay.x2,
+                                });
+                              }
+                            }}
+                            className={`h-7 px-2 rounded-md text-[11px] font-semibold ${
+                              settings.shapeLineModeIso === m
+                                ? 'bg-[#a3e635] text-[#0d0e11]'
+                                : 'text-[#cbd5e1]'
+                            }`}
+                          >
+                            {m === 'horiz' ? 'Horiz' : m === 'vert' ? 'Vert' : 'Diag'}
+                          </button>
+                        ))}
+                      </div>
+                      {settings.shapeLineModeIso === 'diag' && (
+                        <div className="flex items-center gap-0.5">
+                          {[1, 2, 3, 4].map((st) => (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() => {
+                                onUpdateSettings({ ...settings, shapeIsoStep: st });
+                                if (shapeOverlay) {
+                                  setShapeOverlay({ ...shapeOverlay, isoStep: st });
+                                }
+                              }}
+                              className={`h-7 px-1.5 rounded-md text-[11px] font-mono font-semibold ${
+                                settings.shapeIsoStep === st
+                                  ? 'bg-[#38bdf8] text-[#0d0e11]'
+                                  : 'bg-[#1c1f26] text-[#cbd5e1]'
+                              }`}
+                              title={`${st}px horizontal per row step`}
+                            >
+                              {st}px
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFilled = !settings.shapeFilled;
+                        onUpdateSettings({ ...settings, shapeFilled: nextFilled });
+                        if (shapeOverlay) setShapeOverlay({ ...shapeOverlay, filled: nextFilled });
+                      }}
+                      className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold border ${
+                        settings.shapeFilled
+                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
+                          : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
+                      }`}
+                    >
+                      {settings.shapeFilled ? 'Fill' : 'Line'}
+                    </button>
+                  )}
+
+                  {settings.shapeKind === 'triangle' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = settings.shapeTriStyle === 'isosceles' ? 'right' : 'isosceles';
+                          onUpdateSettings({ ...settings, shapeTriStyle: next });
+                          if (shapeOverlay) setShapeOverlay({ ...shapeOverlay, triStyle: next });
+                        }}
+                        className="h-7 px-2 rounded-lg bg-[#1c1f26] border border-white/10 text-[11px] font-semibold text-[#cbd5e1]"
+                      >
+                        {settings.shapeTriStyle === 'isosceles' ? 'Iso' : 'Right'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const idx = TRI_DIRS.indexOf(settings.shapeTriDir);
+                          const next = TRI_DIRS[(idx + 1) % TRI_DIRS.length];
+                          onUpdateSettings({ ...settings, shapeTriDir: next });
+                          if (shapeOverlay) setShapeOverlay({ ...shapeOverlay, triDir: next });
+                        }}
+                        className="h-7 px-2 rounded-lg bg-[#1c1f26] border border-white/10 text-[11px] font-semibold text-[#cbd5e1] capitalize"
+                      >
+                        {settings.shapeTriDir}
+                      </button>
+                    </>
+                  )}
+
+                  {(settings.shapeKind === 'isoCube' ||
+                    settings.shapeKind === 'isoStairs' ||
+                    settings.shapeKind === 'isoRamp' ||
+                    settings.shapeKind === 'isoCylinder' ||
+                    settings.shapeKind === 'isoDome') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextShade = !settings.autoShade;
+                        onUpdateSettings({ ...settings, autoShade: nextShade });
+                        if (shapeOverlay) setShapeOverlay({ ...shapeOverlay, autoShade: nextShade });
+                      }}
+                      className={`h-7 px-2 rounded-lg text-[11px] font-semibold border ${
+                        settings.autoShade
+                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
+                          : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
+                      }`}
+                    >
+                      Shade
+                    </button>
+                  )}
+
+                  {settings.shapeKind === 'isoCube' && (
+                    <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10">
+                      {CUBE_EDGES.map((ed) => (
+                        <button
+                          key={ed.id}
+                          type="button"
+                          onClick={() => {
+                            onUpdateSettings({ ...settings, shapeCubeEdgeStyle: ed.id });
+                            if (shapeOverlay) {
+                              setShapeOverlay({ ...shapeOverlay, cubeEdgeStyle: ed.id });
+                            }
+                          }}
+                          className={`h-6 px-1.5 rounded-md text-[10px] font-semibold ${
+                            settings.shapeCubeEdgeStyle === ed.id
+                              ? 'bg-[#a3e635] text-[#0d0e11]'
+                              : 'text-[#98a0ad]'
+                          }`}
+                        >
+                          {ed.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {(settings.shapeKind === 'isoStairs' || settings.shapeKind === 'isoRamp') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFacing = settings.shapeIsoFacing === 'right' ? 'left' : 'right';
+                        onUpdateSettings({ ...settings, shapeIsoFacing: nextFacing });
+                        if (shapeOverlay) setShapeOverlay({ ...shapeOverlay, isoFacing: nextFacing });
+                      }}
+                      className="h-7 px-2 rounded-lg bg-[#1c1f26] border border-white/10 text-[11px] font-semibold text-[#cbd5e1]"
+                    >
+                      Face: {settings.shapeIsoFacing === 'right' ? 'R' : 'L'}
+                    </button>
+                  )}
+                </div>
+
+                {/* Right Action Cluster: Add (Preview) OR 2-Point Line Fill */}
+                {!shapeOverlay && (
+                  <div className="flex items-center gap-1.5 ml-auto">
+                    {(settings.shapeKind === 'line' || settings.shapeKind === 'isoLine') &&
+                      twoPointLine.start && (
+                        <>
+                          {twoPointLine.end ? (
+                            <button
+                              type="button"
+                              onClick={handleCommitTwoPointLine}
+                              className="h-8 px-3 rounded-lg bg-[#38bdf8] text-[#0d0e11] text-xs font-bold"
+                            >
+                              Fill
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-[#38bdf8] font-medium px-1">
+                              Tap End
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setTwoPointLine({ start: null, end: null })}
+                            className="h-8 px-2 rounded-lg bg-[#1c1f26] border border-white/10 text-[11px] font-medium text-[#98a0ad]"
+                          >
+                            Reset
+                          </button>
+                        </>
+                      )}
+                    {(settings.shapeKind === 'line' || settings.shapeKind === 'isoLine') &&
+                      !twoPointLine.start && (
+                        <span className="text-[10px] text-[#98a0ad] px-1">Tap 2 pts or</span>
+                      )}
+                    <button
+                      type="button"
+                      onClick={handleSpawnShapeOverlay}
+                      className="h-8 px-3 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Row 3 (Active Only When Preview Overlay Exists): Drag/Input Toggle, Dynamic Fields & + Commit */}
+              {shapeOverlay && (
+                <div className="flex items-center justify-between gap-2 flex-wrap pt-1.5 border-t border-white/10">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex items-center p-0.5 rounded-lg bg-[#0d0e11] border border-white/10 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShapeInputMode(false)}
+                        className={`h-7 px-2 rounded-md text-[11px] font-semibold ${
+                          !shapeInputMode ? 'bg-[#a3e635] text-[#0d0e11]' : 'text-[#98a0ad]'
+                        }`}
+                      >
+                        Drag
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShapeInputDrafts({});
+                          setFocusedShapeField(null);
+                          setShapeInputMode(true);
+                        }}
+                        className={`h-7 px-2 rounded-md text-[11px] font-semibold ${
+                          shapeInputMode ? 'bg-[#38bdf8] text-[#0d0e11]' : 'text-[#98a0ad]'
+                        }`}
+                      >
+                        Input
+                      </button>
+                    </div>
+
+                    {!shapeInputMode ? (
+                      <span className="text-[11px] font-mono tabular-nums text-[#cbd5e1]">
+                        {getShapeOverlayBounds(shapeOverlay).label}
+                      </span>
+                    ) : (
+                      (() => {
+                        const renderNumInput = (
+                          field: string,
+                          label: string,
+                          liveVal: number,
+                          min: number,
+                          max: number,
+                          onApplyVal: (num: number) => void
+                        ) => {
+                          const shown =
+                            focusedShapeField === field
+                              ? shapeInputDrafts[field] ?? String(liveVal)
+                              : String(liveVal);
+                          return (
+                            <label key={field} className="flex items-center gap-1 text-[11px] text-[#98a0ad]">
+                              <span>{label}</span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                value={shown}
+                                onFocus={() => {
+                                  setFocusedShapeField(field);
+                                  setShapeInputDrafts((d) => ({ ...d, [field]: String(liveVal) }));
+                                }}
+                                onChange={(e) => {
+                                  const clean = e.target.value.replace(/[^0-9]/g, '');
+                                  setShapeInputDrafts((d) => ({ ...d, [field]: clean }));
+                                  const parsed = parseInt(clean, 10);
+                                  if (clean && !Number.isNaN(parsed)) {
+                                    onApplyVal(Math.max(min, Math.min(max, parsed)));
+                                  }
+                                }}
+                                onBlur={() => setFocusedShapeField((cur) => (cur === field ? null : cur))}
+                                className="w-11 h-7 px-1.5 rounded-md bg-[#0d0e11] border border-white/15 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-[#38bdf8]"
+                              />
+                            </label>
+                          );
+                        };
+
+                        const k = shapeOverlay.kind;
+                        if (k === 'line' || k === 'isoLine') {
+                          const curX2 = shapeOverlay.x2 ?? shapeOverlay.x + shapeOverlay.width - 1;
+                          const curY2 = shapeOverlay.y2 ?? shapeOverlay.y + shapeOverlay.height - 1;
+                          if (shapeOverlay.lineMode === 'horiz') {
+                            const len = Math.abs(curX2 - shapeOverlay.x) + 1;
+                            const dir = curX2 >= shapeOverlay.x ? 1 : -1;
+                            return renderNumInput('len', 'Len', len, 1, proj.width, (n) =>
+                              setShapeOverlay({ ...shapeOverlay, x2: shapeOverlay.x + dir * (n - 1), y2: shapeOverlay.y })
+                            );
+                          }
+                          if (shapeOverlay.lineMode === 'vert') {
+                            const len = Math.abs(curY2 - shapeOverlay.y) + 1;
+                            const dir = curY2 >= shapeOverlay.y ? 1 : -1;
+                            return renderNumInput('len', 'Len', len, 1, proj.height, (n) =>
+                              setShapeOverlay({ ...shapeOverlay, y2: shapeOverlay.y + dir * (n - 1), x2: shapeOverlay.x })
+                            );
+                          }
+                          if (k === 'isoLine' && shapeOverlay.lineMode === 'diag') {
+                            const rows = Math.max(
+                              1,
+                              Math.round(
+                                (Math.abs(curX2 - shapeOverlay.x) / shapeOverlay.isoStep +
+                                  Math.abs(curY2 - shapeOverlay.y)) /
+                                  2
+                              ) + 1
+                            );
+                            const sx = curX2 >= shapeOverlay.x ? 1 : -1;
+                            const sy = curY2 >= shapeOverlay.y ? 1 : -1;
+                            return renderNumInput('rows', 'Rows', rows, 1, 256, (n) =>
+                              setShapeOverlay({
+                                ...shapeOverlay,
+                                x2: shapeOverlay.x + sx * (n - 1) * shapeOverlay.isoStep,
+                                y2: shapeOverlay.y + sy * (n - 1),
+                              })
+                            );
+                          }
+                          const dx = Math.abs(curX2 - shapeOverlay.x) + 1;
+                          const dy = Math.abs(curY2 - shapeOverlay.y) + 1;
+                          const sx = curX2 >= shapeOverlay.x ? 1 : -1;
+                          const sy = curY2 >= shapeOverlay.y ? 1 : -1;
+                          return (
+                            <>
+                              {renderNumInput('dx', 'W', dx, 1, proj.width, (n) =>
+                                setShapeOverlay({ ...shapeOverlay, x2: shapeOverlay.x + sx * (n - 1) })
+                              )}
+                              {renderNumInput('dy', 'H', dy, 1, proj.height, (n) =>
+                                setShapeOverlay({ ...shapeOverlay, y2: shapeOverlay.y + sy * (n - 1) })
+                              )}
+                            </>
+                          );
+                        }
+
+                        if (k === 'isoCube') {
+                          const topH = getCubeTopHeight(shapeOverlay.width);
+                          const wallH = Math.max(2, shapeOverlay.height - topH);
+                          return (
+                            <>
+                              {renderNumInput('w', 'W', shapeOverlay.width, 4, 256, (n) =>
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  width: n,
+                                  height: getCubeTopHeight(n) + wallH,
+                                })
+                              )}
+                              {renderNumInput('wallH', 'Wall', wallH, 2, 256, (n) =>
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  height: topH + n,
+                                })
+                              )}
+                            </>
+                          );
+                        }
+
+                        if (k === 'isoStairs') {
+                          return (
+                            <>
+                              {renderNumInput('w', 'W', shapeOverlay.width, 6, 256, (n) =>
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  width: n,
+                                  height:
+                                    getCubeTopHeight(n) +
+                                    shapeOverlay.stairsSteps * shapeOverlay.stairsRise,
+                                })
+                              )}
+                              {renderNumInput('steps', 'Steps', shapeOverlay.stairsSteps, 2, 8, (n) => {
+                                onUpdateSettings({ ...settings, shapeStairsSteps: n });
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  stairsSteps: n,
+                                  height:
+                                    getCubeTopHeight(shapeOverlay.width) +
+                                    n * shapeOverlay.stairsRise,
+                                });
+                              })}
+                              {renderNumInput('rise', 'Rise', shapeOverlay.stairsRise, 1, 6, (n) => {
+                                onUpdateSettings({ ...settings, shapeStairsRise: n });
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  stairsRise: n,
+                                  height:
+                                    getCubeTopHeight(shapeOverlay.width) +
+                                    shapeOverlay.stairsSteps * n,
+                                });
+                              })}
+                            </>
+                          );
+                        }
+
+                        if (k === 'isoRamp') {
+                          const topH = getCubeTopHeight(shapeOverlay.width);
+                          const slopeH = Math.max(3, shapeOverlay.height - topH);
+                          return (
+                            <>
+                              {renderNumInput('w', 'W', shapeOverlay.width, 6, 256, (n) =>
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  width: n,
+                                  height: getCubeTopHeight(n) + slopeH,
+                                })
+                              )}
+                              {renderNumInput('slope', 'Slope', slopeH, 3, 256, (n) =>
+                                setShapeOverlay({
+                                  ...shapeOverlay,
+                                  height: topH + n,
+                                })
+                              )}
+                            </>
+                          );
+                        }
+
+                        const minW = k === 'isoDome' ? 5 : k === 'isoCylinder' ? 4 : 2;
+                        const minH = k === 'isoCylinder' ? 6 : k === 'isoDome' ? 5 : 2;
+                        return (
+                          <>
+                            {renderNumInput('w', 'W', shapeOverlay.width, minW, 256, (n) =>
+                              setShapeOverlay({ ...shapeOverlay, width: n })
+                            )}
+                            {renderNumInput('h', 'H', shapeOverlay.height, minH, 256, (n) =>
+                              setShapeOverlay({ ...shapeOverlay, height: n })
+                            )}
+                          </>
+                        );
+                      })()
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShapeOverlay(null);
+                        setShapeInputDrafts({});
+                      }}
+                      className="w-8 h-8 rounded-lg bg-[#1c1f26] border border-white/10 text-[#98a0ad] hover:text-white flex items-center justify-center"
+                      aria-label="Discard shape preview"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCommitShapeOverlay}
+                      className="h-8 px-3 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold flex items-center gap-1"
+                      aria-label="Stamp shape onto layer"
+                      title="Stamp onto active layer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Stamp</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         ) : activeTool === 'shade' && !settings.pushCursorMode ? (
