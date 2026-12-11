@@ -658,7 +658,7 @@ export function magicSelectPixels(
     if (!foundOpaque) return null;
   }
 
-  if (target.a === 0 && !contiguous) {
+  if (target.a === 0) {
     return null;
   }
 

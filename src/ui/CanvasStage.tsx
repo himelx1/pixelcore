@@ -10,6 +10,7 @@ import {
 import { adjustPixelBrightness, hexToRgba, rgbaToHex } from '../core/isometric';
 import {
   blendPixelOver,
+  blitBuffer,
   cloneBuffer,
   compositeLayers,
   computeTightBounds,
@@ -188,7 +189,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const pendingTapPoint = useRef<Point | null>(null);
   const workingBuffer = useRef<Uint8ClampedArray | null>(null);
   const selectAnchor = useRef<Point | null>(null);
-  const selectDownClient = useRef<{ x: number; y: number } | null>(null);
   const autofitDragBox = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
   const resizeCorner = useRef<'tl' | 'tr' | 'bl' | 'br' | null>(null);
   const shapeResizeAnchor = useRef<{
@@ -781,7 +781,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         ctx.setLineDash([]);
       }
 
-      if (selectionMode === 'bounds' && !selection.mask) {
+      if (
+        selectionMode === 'bounds' &&
+        !selection.mask &&
+        !(activeTool === 'select' && selectToolMode === 'magic')
+      ) {
         const corners = [
           { x: sx, y: sy },
           { x: sx + sw, y: sy },
@@ -999,6 +1003,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     redrawTick,
     selection,
     selectionMode,
+    selectToolMode,
     shadowPreviewStamps,
     shapeInputMode,
     shapeIsoStep,
@@ -1033,7 +1038,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const hitTestCorner = (clientX: number, clientY: number): 'tl' | 'tr' | 'bl' | 'br' | null => {
-    if (!selection || selectionMode !== 'bounds' || selection.mask || !containerRef.current)
+    if (
+      !selection ||
+      selectionMode !== 'bounds' ||
+      selection.mask ||
+      (activeTool === 'select' && selectToolMode === 'magic') ||
+      !containerRef.current
+    )
       return null;
     const rect = containerRef.current.getBoundingClientRect();
     const { offsetX, offsetY, scale } = viewportRef.current;
@@ -1120,13 +1131,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         return;
       }
 
-      const inside =
+      const isMagicMode = activeTool === 'select' && selectToolMode === 'magic';
+      const insideBounds =
         pt.x >= selection.x &&
         pt.x < selection.x + selection.width &&
         pt.y >= selection.y &&
         pt.y < selection.y + selection.height;
+      const inSelectedPixels =
+        insideBounds &&
+        (!selection.mask ||
+          selection.mask[(pt.y - selection.y) * selection.width + (pt.x - selection.x)] === 1);
+      const canDragSelection = isMagicMode
+        ? selectionMode === 'pixels' && inSelectedPixels
+        : insideBounds;
 
-      if (inside) {
+      if (canDragSelection) {
         strokeMode.current = 'select-move';
         if (selectionMode === 'pixels') {
           const updated = onEnsureSelectionPixelsFloating();
@@ -1163,8 +1182,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (selectToolMode === 'magic') {
         strokeMode.current = 'select-magic-pending';
         pendingTapPoint.current = pt;
-        selectAnchor.current = pt;
-        selectDownClient.current = { x: e.clientX, y: e.clientY };
+        selectAnchor.current = null;
         autofitDragBox.current = null;
         return;
       }
@@ -1525,24 +1543,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    if (
-      strokeMode.current === 'select-magic-pending' &&
-      !magicSelectContiguous &&
-      selectAnchor.current &&
-      selectDownClient.current
-    ) {
-      const movedPx = Math.hypot(
-        e.clientX - selectDownClient.current.x,
-        e.clientY - selectDownClient.current.y
-      );
-      if (movedPx > 12) {
-        const x = Math.min(selectAnchor.current.x, pt.x);
-        const y = Math.min(selectAnchor.current.y, pt.y);
-        const w = Math.abs(pt.x - selectAnchor.current.x) + 1;
-        const h = Math.abs(pt.y - selectAnchor.current.y) + 1;
-        autofitDragBox.current = { x, y, width: w, height: h };
-        setRedrawTick((v) => v + 1);
-      }
+    if (strokeMode.current === 'select-magic-pending') {
       return;
     }
 
@@ -1698,7 +1699,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       workingBuffer.current = null;
       pendingTapPoint.current = null;
       autofitDragBox.current = null;
-      selectDownClient.current = null;
       rawPoints.current = [];
       lassoPoints.current = [];
       return;
@@ -1745,8 +1745,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       autofitDragBox.current = null;
       const activeLayer = layers.find((l) => l.id === activeLayerId);
       if (activeLayer && box) {
+        let layerBuf = activeLayer.data;
+        if (selection?.floating) {
+          layerBuf = cloneBuffer(layerBuf);
+          blitBuffer(
+            layerBuf,
+            width,
+            height,
+            selection.floating.data,
+            selection.floating.width,
+            selection.floating.height,
+            selection.floating.x,
+            selection.floating.y,
+            selection.floating.mask
+          );
+        }
         const tight = computeTightBounds(
-          activeLayer.data,
+          layerBuf,
           width,
           height,
           box.x,
@@ -1764,20 +1779,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       setRedrawTick((v) => v + 1);
     } else if (mode === 'select-magic-pending') {
       const tapPt = pendingTapPoint.current;
-      const box = autofitDragBox.current;
       pendingTapPoint.current = null;
       autofitDragBox.current = null;
-      selectDownClient.current = null;
       const activeLayer = layers.find((l) => l.id === activeLayerId);
       if (activeLayer && tapPt) {
+        let layerBuf = activeLayer.data;
+        if (selection?.floating) {
+          layerBuf = cloneBuffer(layerBuf);
+          blitBuffer(
+            layerBuf,
+            width,
+            height,
+            selection.floating.data,
+            selection.floating.width,
+            selection.floating.height,
+            selection.floating.x,
+            selection.floating.y,
+            selection.floating.mask
+          );
+        }
         const res = magicSelectPixels(
-          activeLayer.data,
+          layerBuf,
           width,
           height,
           tapPt.x,
           tapPt.y,
-          magicSelectContiguous,
-          !magicSelectContiguous && box ? box : undefined
+          magicSelectContiguous
         );
         if (res) {
           onChangeSelection({
@@ -1821,7 +1848,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     selectAnchor.current = null;
-    selectDownClient.current = null;
     resizeCorner.current = null;
     shapeResizeAnchor.current = null;
     shapeEndpointWhich.current = null;

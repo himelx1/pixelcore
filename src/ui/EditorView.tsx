@@ -2322,7 +2322,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                         ? 'bg-[#38bdf8] text-[#0d0e11]'
                         : 'text-[#98a0ad] hover:text-white'
                     }`}
-                    title="Match color across layer or dragged area"
+                    title="Select all pixels on active layer matching tapped color"
                   >
                     Match Color
                   </button>
