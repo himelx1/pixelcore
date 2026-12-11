@@ -13,11 +13,9 @@ import {
   Plus,
   Redo2,
   Settings,
-  Square,
   Undo2,
   X,
 } from 'lucide-react';
-import { computeShapePixels } from '../core/drawingAlgorithms';
 import { HistoryManager } from '../core/history';
 import {
   getIsometricFaceColors,
@@ -49,23 +47,21 @@ import {
 } from '../core/storage';
 import {
   AppSettings,
-  CubeEdgeStyle,
   EditorSessionState,
   FloatingBuffer,
   Layer,
   LightDirection,
   Project,
   SelectionState,
-  ShapeKind,
   SpriteItem,
   ToolId,
   ViewportTransform,
 } from '../core/types';
-import { getToolDef } from '../tools/toolRegistry';
+import { getToolDef, TOOL_REGISTRY } from '../tools/toolRegistry';
 import { CanvasStage } from './CanvasStage';
 import { ColorPickerModal } from './ColorPickerModal';
 import { ExportModal } from './ExportModal';
-import { ShapeIcon, ToolIcon } from './Icons';
+import { ToolIcon } from './Icons';
 import { LayersDrawer } from './LayersDrawer';
 import { SelectionActionBar, SelectionShadowConfig } from './SelectionActionBar';
 import { SpriteLibraryModal } from './SpriteLibraryModal';
@@ -80,24 +76,6 @@ interface EditorViewProps {
   onOpenSettings: () => void;
 }
 
-const SHAPE_KINDS: { id: ShapeKind; label: string }[] = [
-  { id: 'line', label: 'Line' },
-  { id: 'isoLine', label: 'Iso Line' },
-  { id: 'rect', label: 'Rect' },
-  { id: 'ellipse', label: 'Circle' },
-  { id: 'isoDiamond', label: 'Iso Tile' },
-  { id: 'isoCube', label: 'Iso Cube' },
-];
-
-const CUBE_EDGE_STYLES: { id: CubeEdgeStyle; label: string }[] = [
-  { id: '1-edge', label: '1-Edge' },
-  { id: '2-edge', label: '2-Edge' },
-  { id: '3-edge', label: '3-Edge' },
-  { id: '4-edge', label: '4-Edge' },
-  { id: '5-edge', label: '5-Edge' },
-  { id: '6-edge', label: '6-Edge' },
-];
-
 export const EditorView: React.FC<EditorViewProps> = ({
   project: initialProject,
   initialSession,
@@ -108,7 +86,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
 }) => {
   const [proj, setProj] = useState<Project>(initialProject);
   const [activeTool, setActiveTool] = useState<ToolId>(
-    initialSession?.activeProjectId === initialProject.id && initialSession.activeTool
+    initialSession?.activeProjectId === initialProject.id &&
+      initialSession.activeTool &&
+      initialSession.activeTool in TOOL_REGISTRY
       ? initialSession.activeTool
       : 'pencil'
   );
@@ -119,22 +99,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [clipboard, setClipboard] = useState<FloatingBuffer | null>(null);
   const [shadowPreviewCfg, setShadowPreviewCfg] = useState<SelectionShadowConfig | null>(null);
 
-  // Remember per-shape exact numeric inputs cleanly (empty by default)
-  const [shapeDimsByKind, setShapeDimsByKind] = useState<
-    Partial<Record<ShapeKind, { w: string; h: string }>>
-  >({});
-  const shapeWidthInput = shapeDimsByKind[settings.shapeKind]?.w ?? '';
-  const shapeHeightInput = shapeDimsByKind[settings.shapeKind]?.h ?? '';
-  const setShapeDimField = (field: 'w' | 'h', raw: string) => {
-    const clean = raw.replace(/[^0-9]/g, '');
-    setShapeDimsByKind((prev) => ({
-      ...prev,
-      [settings.shapeKind]: {
-        w: field === 'w' ? clean : prev[settings.shapeKind]?.w ?? '',
-        h: field === 'h' ? clean : prev[settings.shapeKind]?.h ?? '',
-      },
-    }));
-  };
   const shadeSwipeStartRef = useRef<{ kind: 'mode' | 'tone'; x: number } | null>(null);
 
   // Mirror column input (hidden/collapsed until Mirror icon is tapped)
@@ -833,59 +797,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
     showToast(`Placed ${sprite.name}`);
   };
 
-  const isSizedShape =
-    settings.shapeKind === 'rect' ||
-    settings.shapeKind === 'ellipse' ||
-    settings.shapeKind === 'isoDiamond';
-
-  // Numeric Shape Placement (only for sized shapes: Rect, Circle, Iso Tile)
-  const shapeNumericDims = useMemo(() => {
-    if (!isSizedShape) return null;
-    const w = parseInt(shapeWidthInput, 10);
-    const h = parseInt(shapeHeightInput, 10);
-    if (!shapeWidthInput || !shapeHeightInput || Number.isNaN(w) || Number.isNaN(h)) {
-      return null;
-    }
-    if (w < 1 || h < 1 || w > 512 || h > 512) return null;
-    return { width: w, height: h };
-  }, [isSizedShape, shapeHeightInput, shapeWidthInput]);
-
-  const handlePlaceNumericShape = () => {
-    if (!shapeNumericDims) return;
-    const activeLayer = proj.layers.find((l) => l.id === proj.activeLayerId);
-    if (!activeLayer) return;
-    const x0 = Math.max(0, Math.floor((proj.width - shapeNumericDims.width) / 2));
-    const y0 = Math.max(0, Math.floor((proj.height - shapeNumericDims.height) / 2));
-    const x1 = x0 + shapeNumericDims.width - 1;
-    const y1 = y0 + shapeNumericDims.height - 1;
-    const stamps = computeShapePixels({
-      kind: settings.shapeKind,
-      x0,
-      y0,
-      x1,
-      y1,
-      color: hexToRgba(proj.activeColor),
-      filled: settings.shapeFilled,
-      thickness: settings.shapeThickness,
-      cubeEdgeStyle: settings.cubeEdgeStyle,
-      autoShade: settings.autoShade,
-      castShadow: settings.castShadow,
-      lightDirection: proj.lightDirection,
-    });
-    const next = cloneBuffer(activeLayer.data);
-    for (const p of stamps) {
-      setPixel(next, proj.width, proj.height, p.x, p.y, p.color);
-      if (settings.symmetryEnabled && settings.symmetryColumn !== null) {
-        const mx = settings.symmetryColumn * 2 - 1 - p.x;
-        if (mx >= 0 && mx < proj.width) {
-          setPixel(next, proj.width, proj.height, mx, p.y, p.color);
-        }
-      }
-    }
-    handleCommitStroke(next);
-    showToast(`Placed ${shapeNumericDims.width}×${shapeNumericDims.height}`);
-  };
-
   // Layer actions
   const handleCreateLayer = () => {
     const newId = `layer-${Date.now()}`;
@@ -1067,14 +978,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
           gridSpacing={settings.gridSpacing}
           gridOpacity={settings.gridOpacity}
           pushCursorMode={settings.pushCursorMode}
-          shapeKind={settings.shapeKind}
-          shapeFilled={settings.shapeFilled}
-          shapeThickness={settings.shapeThickness}
-          cubeEdgeStyle={settings.cubeEdgeStyle}
-          shapeNumericDims={shapeNumericDims}
-          autoShade={settings.autoShade}
-          castShadow={settings.castShadow}
-          lightDirection={proj.lightDirection}
           shadeMode={settings.shadeMode}
           shadeToolMode={settings.shadeToolMode}
           symmetryEnabled={settings.symmetryEnabled}
@@ -1433,159 +1336,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   />
                 </label>
               </div>
-            </div>
-          </div>
-        ) : activeTool === 'shape' && !settings.pushCursorMode ? (
-          <div className="mx-auto w-full max-w-2xl px-2 pb-1">
-            <div className="rounded-2xl bg-[#15171c] border border-white/15 p-2 flex flex-col gap-1.5">
-              {/* Shape Kinds */}
-              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-                {SHAPE_KINDS.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => onUpdateSettings({ ...settings, shapeKind: s.id })}
-                    className={`h-8 px-2.5 rounded-lg flex items-center gap-1 text-xs font-medium shrink-0 transition ${
-                      settings.shapeKind === s.id
-                        ? 'bg-[#a3e635] text-[#0d0e11] font-bold'
-                        : 'bg-[#1c1f26] text-[#cbd5e1]'
-                    }`}
-                  >
-                    <ShapeIcon kind={s.id} className="w-3.5 h-3.5" />
-                    <span>{s.label}</span>
-                  </button>
-                ))}
-              </div>
-
-              {/* Contextual Controls Based Strictly on Active Shape */}
-              {settings.shapeKind === 'line' || settings.shapeKind === 'isoLine' ? (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-[#98a0ad] pl-1">
-                    {settings.shapeKind === 'isoLine' ? 'Iso Step' : 'Row Step'}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {[1, 2, 3, 4].map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => onUpdateSettings({ ...settings, shapeThickness: t })}
-                        className={`w-9 h-8 rounded-lg text-xs font-mono font-semibold ${
-                          settings.shapeThickness === t
-                            ? 'bg-[#a3e635] text-[#0d0e11]'
-                            : 'bg-[#1c1f26] text-[#cbd5e1]'
-                        }`}
-                        title={`${t} horizontal pixel step per row`}
-                      >
-                        {t}px
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : settings.shapeKind === 'isoCube' ? (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateSettings({ ...settings, shapeFilled: !settings.shapeFilled })
-                      }
-                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 ${
-                        settings.shapeFilled
-                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                          : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
-                      }`}
-                    >
-                      <Square className="w-3 h-3" />
-                      <span>{settings.shapeFilled ? 'Fill' : 'Line'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateSettings({ ...settings, autoShade: !settings.autoShade })
-                      }
-                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
-                        settings.autoShade
-                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                          : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
-                      }`}
-                    >
-                      Shade
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateSettings({ ...settings, castShadow: !settings.castShadow })
-                      }
-                      className={`h-8 px-2.5 rounded-lg text-xs font-semibold border ${
-                        settings.castShadow
-                          ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                          : 'bg-[#1c1f26] border-white/10 text-[#98a0ad]'
-                      }`}
-                    >
-                      Shadow
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-1 border-t border-white/5">
-                    {CUBE_EDGE_STYLES.map((st) => (
-                      <button
-                        key={st.id}
-                        type="button"
-                        onClick={() => onUpdateSettings({ ...settings, cubeEdgeStyle: st.id })}
-                        className={`h-7 px-2 rounded-md text-[11px] font-semibold shrink-0 ${
-                          settings.cubeEdgeStyle === st.id
-                            ? 'bg-[#a3e635] text-[#0d0e11]'
-                            : 'bg-[#1c1f26] text-[#cbd5e1]'
-                        }`}
-                      >
-                        {st.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={shapeWidthInput}
-                    onChange={(e) => setShapeDimField('w', e.target.value)}
-                    placeholder="W"
-                    className="w-12 h-8 px-2 rounded-lg bg-[#0d0e11] border border-white/10 text-xs font-mono tabular-nums text-white placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
-                  />
-                  <span className="text-xs text-[#6f7785]">×</span>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={shapeHeightInput}
-                    onChange={(e) => setShapeDimField('h', e.target.value)}
-                    placeholder="H"
-                    className="w-12 h-8 px-2 rounded-lg bg-[#0d0e11] border border-white/10 text-xs font-mono tabular-nums text-white placeholder-[#525866] focus:outline-none focus:border-[#a3e635]"
-                  />
-                  <button
-                    type="button"
-                    disabled={!shapeNumericDims}
-                    onClick={handlePlaceNumericShape}
-                    className="h-8 px-2.5 rounded-lg bg-[#a3e635] text-[#0d0e11] text-xs font-bold disabled:opacity-35"
-                  >
-                    Place
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({ ...settings, shapeFilled: !settings.shapeFilled })
-                    }
-                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 ml-auto ${
-                      settings.shapeFilled
-                        ? 'bg-[#a3e635]/15 border-[#a3e635]/50 text-[#a3e635]'
-                        : 'bg-[#1c1f26] border-white/10 text-[#cbd5e1]'
-                    }`}
-                  >
-                    <Square className="w-3 h-3" />
-                    <span>{settings.shapeFilled ? 'Fill' : 'Line'}</span>
-                  </button>
-                </div>
-              )}
             </div>
           </div>
         ) : activeTool === 'shade' && !settings.pushCursorMode ? (

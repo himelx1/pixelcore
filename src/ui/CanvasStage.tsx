@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   bresenhamLine,
-  computeShapePixels,
   filterPixelPerfect,
   floodFill,
   floodShadeFill,
@@ -17,14 +16,11 @@ import {
   setPixel,
 } from '../core/pixelBuffer';
 import {
-  CubeEdgeStyle,
   GridStyle,
   Layer,
-  LightDirection,
   Point,
   RGBA,
   SelectionState,
-  ShapeKind,
   ToolId,
   ViewportTransform,
 } from '../core/types';
@@ -44,14 +40,6 @@ interface CanvasStageProps {
   gridSpacing: number;
   gridOpacity: number;
   pushCursorMode: boolean;
-  shapeKind: ShapeKind;
-  shapeFilled: boolean;
-  shapeThickness: number;
-  cubeEdgeStyle: CubeEdgeStyle;
-  shapeNumericDims: { width: number; height: number } | null;
-  autoShade: boolean;
-  castShadow: boolean;
-  lightDirection: LightDirection;
   shadeMode: 'lighten' | 'darken';
   shadeToolMode: 'brush' | 'fill';
   symmetryEnabled: boolean;
@@ -86,14 +74,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   gridSpacing,
   gridOpacity,
   pushCursorMode,
-  shapeKind,
-  shapeFilled,
-  shapeThickness,
-  cubeEdgeStyle,
-  shapeNumericDims,
-  autoShade,
-  castShadow,
-  lightDirection,
   shadeMode,
   shadeToolMode,
   symmetryEnabled,
@@ -150,7 +130,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     | 'fill-pending'
     | 'shade'
     | 'shade-fill-pending'
-    | 'shape'
     | 'select-new'
     | 'select-move'
     | 'select-resize'
@@ -162,8 +141,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const shadedThisStroke = useRef<Set<string>>(new Set());
   const pendingTapPoint = useRef<Point | null>(null);
   const workingBuffer = useRef<Uint8ClampedArray | null>(null);
-  const previewPixels = useRef<{ x: number; y: number; color: RGBA }[]>([]);
-  const shapeAnchor = useRef<Point | null>(null);
   const selectAnchor = useRef<Point | null>(null);
   const resizeCorner = useRef<'tl' | 'tr' | 'bl' | 'br' | null>(null);
   const moveStart = useRef<{ px: number; py: number; origX: number; origY: number } | null>(null);
@@ -334,33 +311,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         return;
       }
 
-      if (activeTool === 'shape' && shapeNumericDims) {
-        const next = cloneBuffer(baseData);
-        const stamps = computeShapePixels({
-          kind: shapeKind,
-          x0: cx,
-          y0: cy,
-          x1: cx + Math.max(1, shapeNumericDims.width) - 1,
-          y1: cy + Math.max(1, shapeNumericDims.height) - 1,
-          color: hexToRgba(activeColor),
-          filled: shapeFilled,
-          thickness: shapeThickness,
-          cubeEdgeStyle,
-          autoShade,
-          castShadow,
-          lightDirection,
-        });
-        for (const p of stamps) {
-          setPixel(next, width, height, p.x, p.y, p.color);
-          const mx = getMirrorX(p.x);
-          if (mx !== null) {
-            setPixel(next, width, height, mx, p.y, p.color);
-          }
-        }
-        commitNext(next);
-        return;
-      }
-
       // Default (Pencil)
       const next = cloneBuffer(baseData);
       stampWithSymmetry(next, cx, cy, brushSize, hexToRgba(activeColor));
@@ -370,22 +320,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       activeColor,
       activeLayerId,
       activeTool,
-      autoShade,
       brushSize,
-      castShadow,
-      cubeEdgeStyle,
       getMirrorX,
       height,
       layers,
-      lightDirection,
       onCommitStroke,
       onPickColor,
       shadeMode,
       shadeToolMode,
-      shapeFilled,
-      shapeKind,
-      shapeNumericDims,
-      shapeThickness,
       stampWithSymmetry,
       width,
     ]
@@ -470,17 +412,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (shadowPreviewStamps && shadowPreviewStamps.length > 0) {
       for (const sp of shadowPreviewStamps) {
         blendPixelOver(composited, width, height, sp.x, sp.y, sp.color);
-      }
-    }
-
-    // Live shape preview pixels
-    if (previewPixels.current.length > 0) {
-      for (const p of previewPixels.current) {
-        setPixel(composited, width, height, p.x, p.y, p.color);
-        const mx = getMirrorX(p.x);
-        if (mx !== null) {
-          setPixel(composited, width, height, mx, p.y, p.color);
-        }
       }
     }
 
@@ -787,7 +718,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       gestureLockedRef.current = true;
       strokeMode.current = null;
       workingBuffer.current = null;
-      previewPixels.current = [];
       rawPoints.current = [];
       lassoPoints.current = [];
       pendingTapPoint.current = null;
@@ -967,28 +897,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       setRedrawTick((v) => v + 1);
       return;
     }
-
-    if (activeTool === 'shape') {
-      strokeMode.current = 'shape';
-      shapeAnchor.current = pt;
-      const endX = shapeNumericDims ? pt.x + Math.max(1, shapeNumericDims.width) - 1 : pt.x;
-      const endY = shapeNumericDims ? pt.y + Math.max(1, shapeNumericDims.height) - 1 : pt.y;
-      previewPixels.current = computeShapePixels({
-        kind: shapeKind,
-        x0: pt.x,
-        y0: pt.y,
-        x1: endX,
-        y1: endY,
-        color: hexToRgba(activeColor),
-        filled: shapeFilled,
-        thickness: shapeThickness,
-        cubeEdgeStyle,
-        autoShade,
-        castShadow,
-        lightDirection,
-      });
-      setRedrawTick((v) => v + 1);
-    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1135,43 +1043,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    if (strokeMode.current === 'shape' && shapeAnchor.current) {
-      if (shapeNumericDims) {
-        // Anchor moves fixed-size shape smoothly under finger!
-        previewPixels.current = computeShapePixels({
-          kind: shapeKind,
-          x0: pt.x,
-          y0: pt.y,
-          x1: pt.x + Math.max(1, shapeNumericDims.width) - 1,
-          y1: pt.y + Math.max(1, shapeNumericDims.height) - 1,
-          color: hexToRgba(activeColor),
-          filled: shapeFilled,
-          thickness: shapeThickness,
-          cubeEdgeStyle,
-          autoShade,
-          castShadow,
-          lightDirection,
-        });
-      } else {
-        previewPixels.current = computeShapePixels({
-          kind: shapeKind,
-          x0: shapeAnchor.current.x,
-          y0: shapeAnchor.current.y,
-          x1: pt.x,
-          y1: pt.y,
-          color: hexToRgba(activeColor),
-          filled: shapeFilled,
-          thickness: shapeThickness,
-          cubeEdgeStyle,
-          autoShade,
-          castShadow,
-          lightDirection,
-        });
-      }
-      setRedrawTick((v) => v + 1);
-      return;
-    }
-
     if (strokeMode.current === 'select-new' && selectAnchor.current) {
       const x = Math.min(selectAnchor.current.x, pt.x);
       const y = Math.min(selectAnchor.current.y, pt.y);
@@ -1237,7 +1108,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     if (wasLocked) {
       workingBuffer.current = null;
-      previewPixels.current = [];
       pendingTapPoint.current = null;
       rawPoints.current = [];
       lassoPoints.current = [];
@@ -1287,21 +1157,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
       rawPoints.current = [];
       shadedThisStroke.current.clear();
-    } else if (mode === 'shape') {
-      const activeLayer = layers.find((l) => l.id === activeLayerId);
-      if (activeLayer && previewPixels.current.length > 0) {
-        const next = cloneBuffer(activeLayer.data);
-        for (const p of previewPixels.current) {
-          setPixel(next, width, height, p.x, p.y, p.color);
-          const mx = getMirrorX(p.x);
-          if (mx !== null) {
-            setPixel(next, width, height, mx, p.y, p.color);
-          }
-        }
-        onCommitStroke(next);
-      }
-      previewPixels.current = [];
-      shapeAnchor.current = null;
     } else if (mode === 'lasso') {
       const res = rasterizePolygonMask(lassoPoints.current, width, height);
       lassoPoints.current = [];

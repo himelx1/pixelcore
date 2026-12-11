@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShapeKind, ToolId } from '../core/types';
+import { ToolId } from '../core/types';
 
 interface IconProps {
   className?: string;
@@ -83,15 +83,6 @@ export const ToolIcon: React.FC<{ id: ToolId; className?: string }> = ({
           <path d="M5 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z" />
         </svg>
       );
-    case 'shape':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
-          <path d="M12 3 4 7.5v9L12 21l8-4.5v-9Z" />
-          <path d="M12 12 4 7.5" />
-          <path d="M12 12v9" />
-          <path d="M12 12l8-4.5" />
-        </svg>
-      );
     case 'sprite':
       return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
@@ -157,54 +148,6 @@ export const ToolIcon: React.FC<{ id: ToolId; className?: string }> = ({
           <polyline points="19 9 22 12 19 15" />
           <line x1="2" y1="12" x2="22" y2="12" />
           <line x1="12" y1="2" x2="12" y2="22" />
-        </svg>
-      );
-  }
-};
-
-export const ShapeIcon: React.FC<{ kind: ShapeKind; className?: string }> = ({
-  kind,
-  className = 'w-4 h-4',
-}) => {
-  switch (kind) {
-    case 'line':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className={className}>
-          <line x1="4" y1="20" x2="20" y2="4" />
-        </svg>
-      );
-    case 'isoLine':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className={className}>
-          <line x1="3" y1="16" x2="21" y2="7" />
-          <circle cx="3" cy="16" r="1.5" fill="currentColor" stroke="none" />
-          <circle cx="21" cy="7" r="1.5" fill="currentColor" stroke="none" />
-        </svg>
-      );
-    case 'rect':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
-          <rect x="4" y="5" width="16" height="14" rx="1" />
-        </svg>
-      );
-    case 'ellipse':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className}>
-          <circle cx="12" cy="12" r="8" />
-        </svg>
-      );
-    case 'isoDiamond':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" className={className}>
-          <polygon points="12,5 22,12 12,19 2,12" />
-        </svg>
-      );
-    case 'isoCube':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinejoin="round" className={className}>
-          <polygon points="12,3 21,7.5 12,12 3,7.5" />
-          <path d="M3 7.5v9L12 21v-9" />
-          <path d="M21 7.5v9L12 21" />
         </svg>
       );
   }

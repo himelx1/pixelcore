@@ -6,7 +6,6 @@ export type ToolId =
   | 'fill'
   | 'select'
   | 'lasso'
-  | 'shape'
   | 'sprite'
   | 'layers'
   | 'shade'
@@ -14,16 +13,6 @@ export type ToolId =
   | 'mirror'
   | 'push'
   | 'pan';
-
-export type ShapeKind =
-  | 'line'
-  | 'isoLine'
-  | 'rect'
-  | 'ellipse'
-  | 'isoDiamond'
-  | 'isoCube';
-
-export type CubeEdgeStyle = '1-edge' | '2-edge' | '3-edge' | '4-edge' | '5-edge' | '6-edge';
 
 export type GridStyle = 'square' | 'iso' | 'guides';
 
@@ -107,10 +96,6 @@ export interface AppSettings {
   pushCursorMode: boolean;
   pixelPerfect: boolean;
   brushSize: number;
-  shapeKind: ShapeKind;
-  shapeFilled: boolean;
-  shapeThickness: number;
-  cubeEdgeStyle: CubeEdgeStyle;
   autoShade: boolean;
   castShadow: boolean;
   lightDirection: LightDirection;

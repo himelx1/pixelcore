@@ -1,43 +1,74 @@
-import { computeShapePixels } from './drawingAlgorithms';
-import { hexToRgba } from './isometric';
+import { getIsometricFaceColors, hexToRgba } from './isometric';
 import { createBuffer, setPixel } from './pixelBuffer';
-import { SpriteItem } from './types';
+import { RGBA, SpriteItem } from './types';
+
+function stampIsoDiamond(
+  buf: Uint8ClampedArray,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: RGBA
+): void {
+  const halfH = Math.max(1, Math.floor((x1 - x0) / 4));
+  const cx = Math.round((x0 + x1) / 2);
+  const cy = Math.round((y0 + y1) / 2);
+  for (let dy = -halfH; dy <= halfH; dy++) {
+    const span = (halfH - Math.abs(dy)) * 2;
+    for (let dx = -span; dx <= span; dx++) {
+      setPixel(buf, w, h, cx + dx, cy + dy, color);
+    }
+  }
+}
+
+function stampIsoCube(
+  buf: Uint8ClampedArray,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: RGBA
+): void {
+  const spanX = Math.max(4, x1 - x0);
+  const halfH = Math.max(1, Math.floor(spanX / 4));
+  const halfW = halfH * 2;
+  const extrudeH = Math.max(2, Math.round(Math.max(halfW, (y1 - y0) * 0.55)));
+  const cx = Math.round((x0 + x1) / 2);
+  const topCy = y0 + halfH;
+  const faces = getIsometricFaceColors(color, 'top-left', true);
+
+  for (let dx = -halfW; dx <= 0; dx++) {
+    const yOffset = Math.round(((halfW + dx) / halfW) * halfH);
+    const startY = topCy + yOffset;
+    for (let row = 0; row < extrudeH; row++) {
+      setPixel(buf, w, h, cx + dx, startY + row, faces.left);
+    }
+  }
+  for (let dx = 1; dx <= halfW; dx++) {
+    const yOffset = Math.round(((halfW - dx) / halfW) * halfH);
+    const startY = topCy + yOffset;
+    for (let row = 0; row < extrudeH; row++) {
+      setPixel(buf, w, h, cx + dx, startY + row, faces.right);
+    }
+  }
+  for (let dy = -halfH; dy <= halfH; dy++) {
+    const rowSpan = (halfH - Math.abs(dy)) * 2;
+    for (let dx = -rowSpan; dx <= rowSpan; dx++) {
+      setPixel(buf, w, h, cx + dx, topCy + dy, faces.top);
+    }
+  }
+}
 
 function buildGrassBlock(): SpriteItem {
   const w = 16;
   const h = 16;
   const buf = createBuffer(w, h);
-  // Dirt base cube
-  const dirt = computeShapePixels({
-    kind: 'isoCube',
-    x0: 1,
-    y0: 2,
-    x1: 14,
-    y1: 14,
-    color: hexToRgba('#8B5E3C'),
-    filled: true,
-    autoShade: true,
-    castShadow: false,
-    lightDirection: 'top-left',
-  });
-  for (const p of dirt) setPixel(buf, w, h, p.x, p.y, p.color);
-
-  // Grass top diamond + 2px grass overhang
-  const grass = computeShapePixels({
-    kind: 'isoDiamond',
-    x0: 1,
-    y0: 2,
-    x1: 14,
-    y1: 8,
-    color: hexToRgba('#65A30D'),
-    filled: true,
-    autoShade: true,
-    castShadow: false,
-    lightDirection: 'top-left',
-  });
-  for (const p of grass) {
-    setPixel(buf, w, h, p.x, p.y, hexToRgba('#84CC16'));
-  }
+  stampIsoCube(buf, w, h, 1, 2, 14, 14, hexToRgba('#8B5E3C'));
+  stampIsoDiamond(buf, w, h, 1, 2, 14, 8, hexToRgba('#84CC16'));
   // Grass rim highlight/lip
   for (let x = 1; x <= 7; x++) {
     const y = 5 + Math.floor((x / 7) * 3);
@@ -63,19 +94,7 @@ function buildStoneBlock(): SpriteItem {
   const w = 16;
   const h = 16;
   const buf = createBuffer(w, h);
-  const cube = computeShapePixels({
-    kind: 'isoCube',
-    x0: 1,
-    y0: 1,
-    x1: 14,
-    y1: 14,
-    color: hexToRgba('#64748B'),
-    filled: true,
-    autoShade: true,
-    castShadow: false,
-    lightDirection: 'top-left',
-  });
-  for (const p of cube) setPixel(buf, w, h, p.x, p.y, p.color);
+  stampIsoCube(buf, w, h, 1, 1, 14, 14, hexToRgba('#64748B'));
   // Subtle brick seam
   setPixel(buf, w, h, 3, 9, hexToRgba('#475569'));
   setPixel(buf, w, h, 4, 9, hexToRgba('#475569'));
@@ -138,19 +157,7 @@ function buildCrate(): SpriteItem {
   const w = 14;
   const h = 14;
   const buf = createBuffer(w, h);
-  const cube = computeShapePixels({
-    kind: 'isoCube',
-    x0: 1,
-    y0: 1,
-    x1: 12,
-    y1: 12,
-    color: hexToRgba('#B45309'),
-    filled: true,
-    autoShade: true,
-    castShadow: false,
-    lightDirection: 'top-left',
-  });
-  for (const p of cube) setPixel(buf, w, h, p.x, p.y, p.color);
+  stampIsoCube(buf, w, h, 1, 1, 12, 12, hexToRgba('#B45309'));
   // Diagonal brace highlight
   setPixel(buf, w, h, 3, 7, hexToRgba('#F59E0B'));
   setPixel(buf, w, h, 4, 8, hexToRgba('#F59E0B'));
