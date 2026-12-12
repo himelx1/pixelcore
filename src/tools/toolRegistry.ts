@@ -53,11 +53,6 @@ export const TOOL_REGISTRY: Record<ToolId, ToolDefinition> = {
     shortLabel: 'Select',
     supportsSubOptions: true,
   },
-  lasso: {
-    id: 'lasso',
-    label: 'Lasso Select',
-    shortLabel: 'Lasso',
-  },
   shape: {
     id: 'shape',
     label: 'Shapes',

@@ -5,7 +5,6 @@ export type ToolId =
   | 'eraser'
   | 'fill'
   | 'select'
-  | 'lasso'
   | 'shape'
   | 'sprite'
   | 'layers'
@@ -124,7 +123,7 @@ export interface SelectionState {
   y: number;
   width: number;
   height: number;
-  mask?: Uint8Array; // for lasso selections
+  mask?: Uint8Array; // for masked selections
   floating?: FloatingBuffer;
 }
 

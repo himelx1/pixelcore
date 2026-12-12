@@ -89,10 +89,13 @@ export default function App() {
     return saved;
   };
 
-  const handleOpenHomeWork = async () => {
-    await clearEditorSession();
-    setRestoredSession(null);
-    setScreen('home');
+  const handleProjectDeleted = async (deletedId: string) => {
+    if (activeProject?.id === deletedId) {
+      await clearEditorSession();
+      setRestoredSession(null);
+      setActiveProject(null);
+      setReturnScreen('home');
+    }
   };
 
   return (
@@ -130,7 +133,7 @@ export default function App() {
           onUpdateSettings={handleUpdateSettings}
           onUpdateActiveProject={handleUpdateActiveProject}
           onOpenProject={handleOpenProject}
-          onOpenHomeWork={handleOpenHomeWork}
+          onProjectDeleted={handleProjectDeleted}
           onBack={() => setScreen(returnScreen)}
         />
       )}

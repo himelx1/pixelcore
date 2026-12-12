@@ -4,7 +4,6 @@ import {
   filterPixelPerfect,
   floodFill,
   floodShadeFill,
-  rasterizePolygonMask,
   stampBrush,
 } from '../core/drawingAlgorithms';
 import { adjustPixelBrightness, hexToRgba, rgbaToHex } from '../core/isometric';
@@ -180,7 +179,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     | 'shape-endpoint'
     | 'two-point-start'
     | 'two-point-end'
-    | 'lasso'
     | 'push-cursor'
   >(null);
 
@@ -207,7 +205,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     origY2?: number;
   } | null>(null);
   const moveStart = useRef<{ px: number; py: number; origX: number; origY: number } | null>(null);
-  const lassoPoints = useRef<Point[]>([]);
   const trackpadPrev = useRef<{ clientX: number; clientY: number; accX: number; accY: number } | null>(
     null
   );
@@ -646,22 +643,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     ctx.lineWidth = 1;
     ctx.strokeRect(offsetX - 0.5, offsetY - 0.5, drawW + 1, drawH + 1);
 
-    // Lasso Preview Stroke
-    if (strokeMode.current === 'lasso' && lassoPoints.current.length > 1) {
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      lassoPoints.current.forEach((p, idx) => {
-        const sx = offsetX + (p.x + 0.5) * scale;
-        const sy = offsetY + (p.y + 0.5) * scale;
-        if (idx === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      });
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
     // Auto-Fit / Magic Drag Box Preview
     if (autofitDragBox.current) {
       const box = autofitDragBox.current;
@@ -1078,7 +1059,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       strokeMode.current = null;
       workingBuffer.current = null;
       rawPoints.current = [];
-      lassoPoints.current = [];
       pendingTapPoint.current = null;
       shadedThisStroke.current.clear();
 
@@ -1119,7 +1099,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (!activeLayer) return;
 
     // Selection corner resize or inside-selection drag
-    if (selection && (activeTool === 'select' || activeTool === 'lasso')) {
+    if (selection && activeTool === 'select') {
       const corner = hitTestCorner(e.clientX, e.clientY);
       if (corner) {
         strokeMode.current = 'select-resize';
@@ -1189,13 +1169,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       strokeMode.current = 'select-new';
       selectAnchor.current = pt;
       onChangeSelection({ x: pt.x, y: pt.y, width: 1, height: 1 });
-      return;
-    }
-
-    if (activeTool === 'lasso') {
-      strokeMode.current = 'lasso';
-      lassoPoints.current = [pt];
-      onChangeSelection(null);
       return;
     }
 
@@ -1666,14 +1639,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onUpdateTwoPointLine({ start: twoPointLine.start, end: pt });
       return;
     }
-
-    if (strokeMode.current === 'lasso') {
-      const last = lassoPoints.current[lassoPoints.current.length - 1];
-      if (!last || last.x !== pt.x || last.y !== pt.y) {
-        lassoPoints.current.push(pt);
-        setRedrawTick((v) => v + 1);
-      }
-    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1700,7 +1665,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       pendingTapPoint.current = null;
       autofitDragBox.current = null;
       rawPoints.current = [];
-      lassoPoints.current = [];
       return;
     }
 
@@ -1832,19 +1796,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       pendingTapPoint.current = null;
     } else if (mode === 'two-point-end' && pendingTapPoint.current) {
       pendingTapPoint.current = null;
-    } else if (mode === 'lasso') {
-      const res = rasterizePolygonMask(lassoPoints.current, width, height);
-      lassoPoints.current = [];
-      if (res) {
-        onChangeSelection({
-          x: res.x,
-          y: res.y,
-          width: res.width,
-          height: res.height,
-          mask: res.mask,
-        });
-      }
-      setRedrawTick((v) => v + 1);
     }
 
     selectAnchor.current = null;

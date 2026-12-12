@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, FolderOpen, Grid, Pencil, Plus, Settings, Trash2, Check, X } from 'lucide-react';
+import { Grid, Plus, Settings } from 'lucide-react';
 import {
   createProjectObject,
   deleteProject,
-  duplicateProject,
+  formatDefaultProjectName,
   getAllProjects,
   saveProject,
 } from '../core/storage';
 import { AppSettings, Project } from '../core/types';
 import { PixelCoreEmblem } from './Icons';
+import { MyWorkList } from './MyWorkList';
 import { PWAInstallButton } from './usePWAInstall';
 
 interface HomeViewProps {
@@ -49,8 +50,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameText, setRenameText] = useState('');
 
   const refreshProjects = async () => {
     setLoadingProjects(true);
@@ -97,7 +96,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
 
     const proj = createProjectObject({
-      name: name.trim() || `Scene ${w}x${h}`,
+      name: name.trim() || formatDefaultProjectName(),
       width: w,
       height: h,
       isometricGrid: isoGrid,
@@ -110,35 +109,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
     onOpenProject(saved);
   };
 
-  const handleDuplicate = async (proj: Project) => {
-    const copy = await duplicateProject(proj);
-    setProjects((prev) => [copy, ...prev]);
-  };
-
   const handleDelete = async (id: string) => {
     await deleteProject(id);
     setProjects((prev) => prev.filter((p) => p.id !== id));
   };
 
-  const startRename = (proj: Project) => {
-    setRenamingId(proj.id);
-    setRenameText(proj.name);
-  };
-
-  const commitRename = async (proj: Project) => {
-    const nextName = renameText.trim();
-    if (nextName && nextName !== proj.name) {
-      const saved = await saveProject({ ...proj, name: nextName });
-      setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-    }
-    setRenamingId(null);
-  };
-
-  const formatTime = (ts: number) => {
-    const d = new Date(ts);
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) +
-      ' · ' +
-      d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const handleRename = async (proj: Project, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed || trimmed === proj.name) return;
+    const saved = await saveProject({ ...proj, name: trimmed });
+    setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
   };
 
   return (
@@ -317,139 +297,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </section>
           </form>
         ) : (
-          <section className="flex flex-col gap-3">
-            {loadingProjects ? (
-              <div className="py-12 text-center text-sm text-[#98a0ad]">Loading projects...</div>
-            ) : projects.length === 0 ? (
-              <div className="rounded-2xl bg-[#15171c] border border-white/10 p-8 flex flex-col items-center justify-center gap-3 text-center">
-                <FolderOpen className="w-8 h-8 text-[#6f7785]" />
-                <div className="text-sm font-medium text-[#cbd5e1]">No saved projects yet</div>
-                <button
-                  type="button"
-                  onClick={() => setTab('create')}
-                  className="min-h-[44px] px-5 rounded-xl bg-[#a3e635] text-[#0d0e11] text-sm font-semibold"
-                >
-                  Create New
-                </button>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {projects.map((proj) => (
-                  <div
-                    key={proj.id}
-                    className="rounded-2xl bg-[#15171c] border border-white/10 p-3.5 flex flex-col gap-3"
-                  >
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => onOpenProject(proj)}
-                        className="w-16 h-16 shrink-0 rounded-xl bg-[#0d0e11] border border-white/10 overflow-hidden flex items-center justify-center p-1"
-                        style={{
-                          backgroundImage:
-                            'linear-gradient(45deg, #1b1e25 25%, transparent 25%), linear-gradient(-45deg, #1b1e25 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1b1e25 75%), linear-gradient(-45deg, transparent 75%, #1b1e25 75%)',
-                          backgroundSize: '12px 12px',
-                          backgroundPosition: '0 0, 0 6px, 6px -6px, -6px 0',
-                        }}
-                      >
-                        {proj.thumbnailDataUrl && (
-                          <img
-                            src={proj.thumbnailDataUrl}
-                            alt={proj.name}
-                            className="w-full h-full object-contain pixelated"
-                          />
-                        )}
-                      </button>
-
-                      <div className="min-w-0 flex-1 flex flex-col gap-1">
-                        {renamingId === proj.id ? (
-                          <div className="flex items-center gap-1">
-                            <input
-                              type="text"
-                              value={renameText}
-                              onChange={(e) => setRenameText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') commitRename(proj);
-                                if (e.key === 'Escape') setRenamingId(null);
-                              }}
-                              autoFocus
-                              className="w-full min-h-[36px] px-2 rounded-lg bg-[#0d0e11] border border-[#a3e635] text-sm text-white focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => commitRename(proj)}
-                              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[#a3e635] text-[#0d0e11]"
-                              aria-label="Save name"
-                            >
-                              <Check className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setRenamingId(null)}
-                              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[#1c1f26] text-[#98a0ad]"
-                              aria-label="Cancel rename"
-                            >
-                              <X className="w-4 h-4" />
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => onOpenProject(proj)}
-                            className="text-left text-sm font-semibold text-[#f2f4f7] truncate hover:text-[#a3e635]"
-                          >
-                            {proj.name}
-                          </button>
-                        )}
-                        <div className="text-xs text-[#98a0ad] tabular-nums flex items-center gap-1.5">
-                          <span>
-                            {proj.width}×{proj.height}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="truncate">{formatTime(proj.updatedAt)}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 pt-1 border-t border-white/5">
-                      <button
-                        type="button"
-                        onClick={() => onOpenProject(proj)}
-                        className="flex-1 min-h-[40px] rounded-xl bg-[#a3e635] text-[#0d0e11] text-xs font-bold hover:bg-[#bef264] transition"
-                      >
-                        Open
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startRename(proj)}
-                        className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-[#1c1f26] text-[#cbd5e1] hover:text-white"
-                        aria-label="Rename"
-                        title="Rename"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDuplicate(proj)}
-                        className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-[#1c1f26] text-[#cbd5e1] hover:text-white"
-                        aria-label="Duplicate"
-                        title="Duplicate"
-                      >
-                        <Copy className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(proj.id)}
-                        className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-[#1c1f26] text-rose-400 hover:bg-rose-500/15"
-                        aria-label="Delete"
-                        title="Delete"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+          <section>
+            <MyWorkList
+              projects={projects}
+              loading={loadingProjects}
+              onOpenProject={onOpenProject}
+              onRenameProject={handleRename}
+              onDeleteProject={handleDelete}
+              emptyAction={{ label: 'Create New', onClick: () => setTab('create') }}
+            />
           </section>
         )}
       </main>

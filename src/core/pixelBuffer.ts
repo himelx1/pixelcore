@@ -519,6 +519,44 @@ export function computeResizeOffset(
   return { dx, dy };
 }
 
+export function computeAutoFitResizeOffset(
+  layers: { data: Uint8ClampedArray }[],
+  oldW: number,
+  oldH: number,
+  newW: number,
+  newH: number
+): { dx: number; dy: number } {
+  let minX = oldW;
+  let minY = oldH;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (const layer of layers) {
+    const buf = layer.data;
+    for (let y = 0; y < oldH; y++) {
+      for (let x = 0; x < oldW; x++) {
+        if (buf[(y * oldW + x) * 4 + 3] > 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return { dx: 0, dy: 0 };
+  }
+
+  const artW = maxX - minX + 1;
+  const artH = maxY - minY + 1;
+  return {
+    dx: Math.floor((newW - artW) / 2) - minX,
+    dy: Math.floor((newH - artH) / 2) - minY,
+  };
+}
+
 export function resizeLayerBuffer(
   src: Uint8ClampedArray,
   oldW: number,

@@ -15,6 +15,7 @@ import {
   Redo2,
   Scan,
   Settings,
+  Trash2,
   Undo2,
   Wand2,
   X,
@@ -168,6 +169,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
+  const [confirmEraseAll, setConfirmEraseAll] = useState(false);
   const [cursorCoords, setCursorCoords] = useState({
     x: Math.floor(initialProject.width / 2),
     y: Math.floor(initialProject.height / 2),
@@ -292,6 +294,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const handleUndo = useCallback(() => {
     setSelection(null);
+    setConfirmEraseAll(false);
     setProj((prev) => {
       const snap = historyRef.current.undo(prev.layers, prev.activeLayerId);
       if (!snap) return prev;
@@ -308,6 +311,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const handleRedo = useCallback(() => {
     setSelection(null);
+    setConfirmEraseAll(false);
     setProj((prev) => {
       const snap = historyRef.current.redo(prev.layers, prev.activeLayerId);
       if (!snap) return prev;
@@ -1154,7 +1158,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       return;
     }
     setOpenDrawerBar('none');
-    if (id !== 'select' && id !== 'lasso' && selection) {
+    if (id !== 'select' && selection) {
       commitFloatingIfNeeded();
     }
     if (id !== 'shape') {
@@ -1286,16 +1290,52 @@ export const EditorView: React.FC<EditorViewProps> = ({
           onUpdateTwoPointLine={setTwoPointLine}
         />
 
+        {/* Confirmation Prompt for Erase All (Scoped to Active Layer Only) */}
+        {confirmEraseAll && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-24px)] max-w-sm px-3.5 py-2.5 rounded-xl bg-[#12141a]/95 backdrop-blur-md border border-rose-500/45 shadow-2xl flex items-center justify-between gap-2.5"
+            role="alertdialog"
+            aria-label={`Clear ${activeLayer?.name ?? 'Active Layer'}`}
+          >
+            <span className="text-xs font-medium text-[#f2f4f7] truncate">
+              Clear &ldquo;{activeLayer?.name ?? 'Layer'}&rdquo;?
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmEraseAll(false)}
+                className="h-8 px-3 rounded-lg bg-[#1c1f26] border border-white/10 text-xs font-semibold text-[#cbd5e1] hover:text-white"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetName = activeLayer?.name ?? 'Layer';
+                  setSelection(null);
+                  setConfirmEraseAll(false);
+                  handleCommitStroke(createBuffer(proj.width, proj.height));
+                  showToast(`Cleared "${targetName}"`);
+                }}
+                className="h-8 px-3 rounded-lg bg-rose-500 text-xs font-bold text-white hover:bg-rose-400"
+              >
+                Yes
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Toast Feedback (Zero Emojis) */}
-        {toast && (
+        {toast && !confirmEraseAll && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-lg bg-[#0d0e11]/92 border border-[#a3e635]/40 text-xs font-medium text-[#f2f4f7] shadow-lg pointer-events-none">
             {toast}
           </div>
         )}
 
-        {/* Standalone Isolated Floating Controls (Bottom-Left: Undo & Redo) */}
+        {/* Standalone Isolated Floating Controls (Bottom-Left: Undo, Redo & Erase All) */}
         {!settings.pushCursorMode && (
-          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2.5 pointer-events-none">
+          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 pointer-events-none">
             <button
               type="button"
               disabled={!historyRef.current.canUndo()}
@@ -1317,6 +1357,20 @@ export const EditorView: React.FC<EditorViewProps> = ({
               title="Redo"
             >
               <Redo2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => setConfirmEraseAll((v) => !v)}
+              className={`pointer-events-auto w-10 h-10 rounded-full backdrop-blur-md border shadow-lg flex items-center justify-center active:scale-95 transition ${
+                confirmEraseAll
+                  ? 'bg-rose-500 border-rose-400 text-white'
+                  : 'bg-[#12141a]/90 border-white/15 text-rose-400 hover:border-rose-400/50'
+              }`}
+              aria-label="Erase All on Active Layer"
+              title={`Erase All (${activeLayer?.name ?? 'Active Layer'})`}
+            >
+              <Trash2 className="w-4 h-4" />
             </button>
           </div>
         )}

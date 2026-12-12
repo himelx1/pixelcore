@@ -18,7 +18,6 @@ export const DEFAULT_TOOL_ORDER: ToolId[] = [
   'eraser',
   'fill',
   'select',
-  'lasso',
   'shape',
   'sprite',
   'layers',
@@ -145,6 +144,17 @@ export async function deleteProject(id: string): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export function formatDefaultProjectName(date = new Date()): string {
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const yy = String(date.getFullYear()).slice(-2);
+  const hours24 = date.getHours();
+  const ampm = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 || 12;
+  const mins = String(date.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd}-${yy} ${hours12}:${mins} ${ampm}`;
 }
 
 export function createProjectObject(opts: {
